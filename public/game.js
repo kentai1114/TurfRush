@@ -59,7 +59,10 @@
   const capOf = (b) => LVL_CAP[b.lvl - 1];
   // troops / second; on Hard, enemy (AI) bases grow faster
   const growRate = (b) => GROWTH * b.size * LVL_GROW[b.lvl - 1] * (b.kind === 'barracks' ? 2 : 1)
-    * (b.owner >= 2 && !demo ? cfg.aiGrow : 1);
+    * (b.owner >= 2 && !demo ? cfg.aiGrow : 1) * (b.owner === bossId ? BOSS_GROW : 1);
+  // Boss levels: everyone except the boss is on one team (player + allied AIs).
+  const team = (o) => (bossId && o !== NEUTRAL ? (o === bossId ? 2 : 1) : o);
+  const hostile = (a, b) => team(a) !== team(b);
 
   // ---------------------------------------------------------------- storage
   const store = {
@@ -154,8 +157,11 @@
   }
 
   // ---------------------------------------------------------------- level config
-  const isFogLevel = (lv) => lv % 5 === 0;
+  const isBossLevel = (lv) => lv % 10 === 0;
+  const isFogLevel = (lv) => lv % 5 === 0 && !isBossLevel(lv);
   const mapTypeOf = (lv) => MAP_TYPES[(lv - 1) % MAP_TYPES.length];
+  const BOSS_GROW = 1.2;      // boss bases grow this much faster (on top of difficulty)
+  const BOSS_THINK = 1.2;     // ...but the boss decides a little slower
   function levelConfig(lv, d) {
     const D = DIFFS[d];
     const ais = lv <= 2 ? 1 : lv <= 5 ? 2 : lv <= 9 ? 3 : 4;
@@ -165,6 +171,7 @@
       bases: Math.min(8 + Math.round(lv * 1.25) + ais, 32),
       mapType: mapTypeOf(lv),
       fog: isFogLevel(lv),
+      boss: isBossLevel(lv),
       specials: lv < 2 ? 0 : Math.min(1 + Math.floor(lv / 3), 6),
       kinds,
       playerStart: 15,
@@ -191,6 +198,7 @@
   let ownInc = new Int32Array(0); // units heading to a base that already belongs to their owner
   let vis = new Uint8Array(0);    // fog of war: visible bases
   let cfg = levelConfig(1, 1);
+  let bossId = 0;                // owner id of the boss on boss levels, else 0
   let state = 'menu';            // menu | play | pause | over
   let demo = true;
   let level = 1, speed = 1, sendPct = 1, elapsed = 0, realTime = 0;
@@ -412,6 +420,19 @@
       b.kind = cfg.kinds[i % cfg.kinds.length];
       if (b.kind === 'tower' || b.kind === 'castle') b.troops += 4;
     }
+    // boss: a fortified home castle plus a few Lv2/Lv3 bases around it, one of them a tower
+    if (bossId) {
+      const home = bases.find((b) => b.owner === bossId);
+      home.kind = 'castle'; home.lvl = 3; home.troops = [45, 60, 75][diff];
+      const ring = home.adj.map((v) => bases[v]).filter((b) => b.owner === NEUTRAL)
+        .sort((a, b) => b.size - a.size).slice(0, 2);
+      ring.forEach((b, i) => {
+        b.owner = bossId;
+        b.kind = i === 0 ? 'tower' : 'normal';
+        b.lvl = i === 0 ? 3 : 2;
+        b.troops = [25, 35, 45][diff];
+      });
+    }
     for (const b of bases) b.troops = Math.min(capOf(b), b.troops);
   }
 
@@ -422,6 +443,7 @@
     cfg = levelConfig(demo ? 6 : lv, demo ? 1 : diff);
     if (demo) { cfg.mapType = MAP_TYPES[(Math.random() * MAP_TYPES.length) | 0]; cfg.fog = false; }
     const nAI = demo ? 3 : cfg.ais;
+    bossId = !demo && cfg.boss ? 2 : 0; // the start farthest from the player is the boss
     if (!demo) showHint(lv <= 2); // before measuring, so the map leaves room for it
     const a = availArea();
     const seed = demo ? (Math.random() * 1e9) | 0 : lv * 7919 + 1013;
@@ -435,7 +457,7 @@
     computeView();
     buildPowerBar();
     if (!demo) {
-      $('lvlLabel').textContent = `第 ${lv} 關 · ${cfg.mapType.name}` + (cfg.fog ? ' · 迷霧' : '');
+      $('lvlLabel').textContent = `第 ${lv} 關 · ${cfg.mapType.name}` + (cfg.fog ? ' · 迷霧' : '') + (bossId ? ' · 魔王' : '');
       hudEl.classList.remove('off');
       // tell the player which buildings this map has (and what a brand-new one does)
       const present = {};
@@ -447,6 +469,7 @@
         intro = '本關建築：' + Object.keys(present).map((k) => `${KINDS[k].icon}${KINDS[k].name}×${present[k]}`).join('　');
       }
       if (cfg.fog) intro = (intro ? intro + '\n' : '') + '迷霧關：只睇到同你相連嘅格，遠啲嘅顯示 ?';
+      if (bossId) intro = '👑 魔王關！其他電腦同你聯手，一齊打低 👑 魔王就贏\n魔王加兵特別快，有城堡同箭塔守住';
       if (intro) setTimeout(() => toast(intro, 3800), 400);
       state = 'play';
     }
@@ -547,7 +570,7 @@
   }
 
   function arrive(u, b) {
-    if (b.owner === u.owner) { if (b.troops < capOf(b)) b.troops++; return; }
+    if (!hostile(b.owner, u.owner)) { if (b.troops < capOf(b)) b.troops++; return; } // own or allied base: reinforce
     if (b.kind === 'castle') { b.absorb = !b.absorb; if (b.absorb) { b.hit = 0.08; return; } } // every 2nd hit absorbed
     b.troops--;
     b.hit = 0.12;
@@ -588,7 +611,7 @@
           const arr = grid.get((cx + dx) * 4096 + cy + dy);
           if (!arr) continue;
           for (const v of arr) {
-            if (v.dead || v.owner === u.owner) continue;
+            if (v.dead || !hostile(v.owner, u.owner)) continue;
             const ddx = v.x - u.x, ddy = v.y - u.y;
             if (ddx * ddx + ddy * ddy < hd2) {
               u.dead = v.dead = true;
@@ -609,7 +632,7 @@
       if (b.fire > 0) continue;
       let best = null, bd = r2;
       for (const u of units) {
-        if (u.dead || u.owner === b.owner) continue;
+        if (u.dead || !hostile(u.owner, b.owner)) continue;
         const d = (u.x - b.x) ** 2 + (u.y - b.y) ** 2;
         if (d < bd) { bd = d; best = u; }
       }
@@ -685,7 +708,7 @@
     for (const ai of ais) {
       ai.t -= dt;
       if (ai.t <= 0) {
-        ai.t = cfg.think * (0.7 + Math.random() * 0.6);
+        ai.t = cfg.think * (0.7 + Math.random() * 0.6) * (ai.id === bossId ? BOSS_THINK : 1);
         aiThink(ai.id);
       }
     }
@@ -707,7 +730,7 @@
     }
     if (state !== 'play') return;
     if (!alive.has(PLAYER)) endGame(false);
-    else if (![...alive].some((o) => o >= 2)) endGame(true);
+    else if (bossId ? !alive.has(bossId) : ![...alive].some((o) => o >= 2)) endGame(true);
   }
 
   // ---------------------------------------------------------------- AI
@@ -727,13 +750,13 @@
     const cache = new Map();
     const P = (s) => { let p = cache.get(s.id); if (!p) cache.set(s.id, (p = pathsFrom(s, id))); return p; };
     const send = (s, t, n) => { if (n > 0) { issueOrder(s, t, n, id); busy.add(s.id); } };
-    const isFront = (b) => b.adj.some((v) => bases[v].owner !== id);
+    const isFront = (b) => b.adj.some((v) => hostile(bases[v].owner, id));
 
     // 1. defend threatened bases
     if (Math.random() < cfg.defend) {
       for (const m of mine) {
         let enemy = 0;
-        for (let k = 1; k < OWNERS.length; k++) if (k !== id) enemy += inc[m.id][k];
+        for (let k = 1; k < OWNERS.length; k++) if (hostile(k, id)) enemy += inc[m.id][k];
         if (!enemy) continue;
         if (m.kind === 'castle') enemy = Math.ceil(enemy / 2);
         const have = m.troops + inc[m.id][id];
@@ -756,8 +779,12 @@
 
     // 2. attack a neighbouring territory
     const frontier = new Set();
-    for (const m of mine) for (const v of m.adj) if (bases[v].owner !== id) frontier.add(v);
-    for (let attack = 0; attack < cfg.attacks; attack++) {
+    for (const m of mine) for (const v of m.adj) if (hostile(bases[v].owner, id)) frontier.add(v);
+    // the boss is strong but deliberate: one attack at a time (two on Hard) and a wider safety margin
+    const isBoss = id === bossId;
+    const nAttacks = isBoss ? (diff === 2 ? 2 : 1) : cfg.attacks;
+    const margin = cfg.margin + (isBoss ? 0.2 : 0);
+    for (let attack = 0; attack < nAttacks; attack++) {
       let best = null;
       for (const tid of frontier) {
         const t = bases[tid];
@@ -773,11 +800,11 @@
           def = Math.min(capOf(t), def + (d0 / UNIT_SPEED) * rate) + inc[tid][t.owner];
         }
         let others = 0;
-        for (let k = 1; k < OWNERS.length; k++) if (k !== id && k !== t.owner) others += inc[tid][k];
+        for (let k = 1; k < OWNERS.length; k++) if (k !== id && hostile(k, t.owner)) others += inc[tid][k];
         def -= others * 0.5 + inc[tid][id];
         if (t.kind === 'castle') def *= 2;
         if (t.kind === 'tower') def += 5;
-        const need = Math.ceil(def * cfg.margin + 2);
+        const need = Math.ceil(def * margin + 2);
         if (need <= 0) continue;
         let sum = 0;
         const used = [];
@@ -788,6 +815,7 @@
         }
         if (sum < need) continue;
         let w = t.owner === NEUTRAL ? 1 : t.owner === PLAYER && !demo ? cfg.playerBias : 0.9;
+        if (bossId && t.owner === bossId) w = 2.2; // allies gang up on the boss
         if (t.kind !== 'normal') w *= 1.25;
         const avgD = used.reduce((acc, [s]) => acc + P(s).d[tid], 0) / used.length;
         const score = (w * (0.6 + t.size * 0.4)) / (need + avgD * 0.06);
@@ -1300,6 +1328,10 @@
       ctx.font = '15px system-ui,-apple-system,"Apple Color Emoji","Segoe UI Emoji",sans-serif';
       ctx.fillText(KINDS[b.kind].icon, bx, by + 1);
     }
+    if (bossId && b.owner === bossId) { // crown marks the boss's bases
+      ctx.font = '16px system-ui,-apple-system,"Apple Color Emoji","Segoe UI Emoji",sans-serif';
+      ctx.fillText('👑', x, y - rr - 9);
+    }
   }
 
   function roundRect(x, y, w, h, r) {
@@ -1466,6 +1498,7 @@
       const locked = lv > unlocked;
       html += `<button class="lvl-cell${lv === unlocked ? ' cur' : ''}${locked ? ' locked' : ''}" data-lv="${lv}">`
         + (isFogLevel(lv) ? '<i class="fog">霧</i>' : '')
+        + (isBossLevel(lv) ? '<i class="fog boss">魔王</i>' : '')
         + `<b>${locked ? '🔒' : lv}</b><span class="st">${starHtml(locked ? 0 : starsOf(lv))}</span>`
         + `<span class="mt">${mapTypeOf(lv).name}</span></button>`;
     }
@@ -1510,7 +1543,7 @@
       sfx('win');
     } else sfx('lose');
     setTimeout(() => {
-      $('resTitle').textContent = won ? '勝利！' : '失敗…';
+      $('resTitle').textContent = won ? (bossId ? '👑 打低魔王！' : '勝利！') : '失敗…';
       $('resTitle').style.color = won ? '#60a5fa' : '#f87171';
       $('resStars').innerHTML = won ? starHtml(got) : '';
       $('resSub').textContent = won

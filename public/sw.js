@@ -1,6 +1,6 @@
 // Offline cache: serve from cache instantly, refresh the cache in the background.
 // Bump CACHE when you want every player to drop the old files at once.
-const CACHE = 'turf-rush-v6';
+const CACHE = 'turf-rush-v7';
 const ASSETS = ['./', 'index.html', 'style.css', 'game.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

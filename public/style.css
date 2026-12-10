@@ -47,6 +47,7 @@ button { font-family: inherit; cursor: pointer; }
   animation: pulse 1.6s ease-in-out infinite;
 }
 #hint.hidden { display: none; }
+.hidden { display: none !important; }
 #hint small { font-weight: 600; color: var(--muted); font-size: 13px; }
 @keyframes pulse { 50% { opacity: .55; } }
 
@@ -142,6 +143,7 @@ button.small { padding: 9px 12px; font-size: 14px; background: rgba(255,255,255,
   position: absolute; top: 3px; right: 3px; font-size: 9px; font-style: normal; font-weight: 800;
   background: #64748b; color: #fff; border-radius: 5px; padding: 0 3px; line-height: 14px;
 }
+.lvl-cell .fog.boss { background: #b91c1c; }
 .lvl-cell.cur { background: #2563eb; box-shadow: 0 0 0 2px #93c5fd inset; }
 .lvl-cell.cur .mt { color: #dbeafe; }
 .lvl-cell.locked { opacity: .35; }
