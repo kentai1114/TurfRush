@@ -1639,10 +1639,4 @@
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
   }
 
-  // tiny debug handle for testing in the console
-  window.__turf = {
-    get state() { return state; }, get bases() { return bases; }, get units() { return units; }, get routes() { return routes; },
-    get mountains() { return mountains; }, get cfg() { return cfg; }, get elapsed() { return elapsed; },
-    view, toScreen: (b) => ({ x: view.ox + b.x * view.scale, y: view.oy + b.y * view.scale }),
-  };
 })();

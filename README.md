@@ -73,3 +73,7 @@ cd public && python3 -m http.server 8000
 | `public/game.js` | 遊戲邏輯：地圖生成（Voronoi）、兵團、碰撞、AI、關卡 |
 | `public/sw.js`、`manifest.webmanifest` | PWA 離線同安裝 |
 | `.github/workflows/deploy.yml` | GitHub Pages 自動部署 |
+
+## 授權
+
+MIT License，詳情睇 [LICENSE](LICENSE)。
