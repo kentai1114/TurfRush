@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-Hant-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="地盤戰">
+<meta name="description" content="拖動出兵、攻佔地盤嘅即時策略小遊戲，手機瀏覽器直接玩，可離線。">
+<title>Turf Rush 地盤戰</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud" class="off">
+  <button id="btnPause" class="icon-btn" aria-label="暫停">❚❚</button>
+  <div class="hud-mid">
+    <div id="lvlLabel">第 1 關</div>
+    <div id="powerBar"></div>
+  </div>
+  <button id="btnMode" class="icon-btn mode" aria-label="出兵模式">➜ 單次</button>
+  <button id="btnSpeed" class="icon-btn" aria-label="速度">1×</button>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<div id="hint" class="hidden">👆 由<b class="c-blue">藍色</b>基地拖去<b>相連</b>嘅地盤出兵</div>
+
+<div id="menu" class="screen">
+  <div class="logo">
+    <div class="logo-en">TURF RUSH</div>
+    <div class="logo-zh">地盤戰</div>
+  </div>
+  <div class="lvl-pick">
+    <button id="prevLv" class="icon-btn" aria-label="上一關">‹</button>
+    <div class="lvl-num"><span>關卡</span><b id="menuLv">1</b></div>
+    <button id="nextLv" class="icon-btn" aria-label="下一關">›</button>
+  </div>
+  <button id="btnPlay" class="big">開始</button>
+  <div class="howto">
+    拖住你嘅<b class="c-blue">藍色</b>基地去其他基地出兵<br>
+    只可以攻打同你地盤<b>相連</b>嘅格，⛰ 山過唔到<br>
+    兵會沿住你自己嘅地盤行去前線<br>
+    每個基地最多 <b>40</b> 兵<br>
+    <b>↻ 自動</b>模式：拖一次就不停送兵，撳基地取消<br>
+    攻佔晒所有敵人基地就贏
+  </div>
+  <div class="row">
+    <button id="btnMute" class="small">🔊 聲音：開</button>
+    <button id="btnReset" class="small">重設進度</button>
+  </div>
+</div>
+
+<div id="pauseScr" class="screen hidden">
+  <h2>暫停</h2>
+  <button id="btnResume" class="big">繼續</button>
+  <button id="btnRestart" class="mid">重新開始</button>
+  <button id="btnQuit" class="mid">返主頁</button>
+</div>
+
+<div id="resultScr" class="screen hidden">
+  <h2 id="resTitle">勝利！</h2>
+  <p id="resSub"></p>
+  <button id="btnNext" class="big">下一關</button>
+  <button id="btnRetry" class="mid">再玩一次</button>
+  <button id="btnHome" class="mid">返主頁</button>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
