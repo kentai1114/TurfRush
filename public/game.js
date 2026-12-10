@@ -49,11 +49,17 @@
     { id: 'range', name: '山脈' },
   ];
   const DIFFS = [
-    { name: '簡單', think: 1.5, margin: 0.25, aiStart: -4, defend: 0.6, attacks: 0, upgrade: 0.3, bias: 0.5 },
-    { name: '普通', think: 1, margin: 0, aiStart: 0, defend: 1, attacks: 0, upgrade: 1, bias: 1 },
-    { name: '困難', think: 0.7, margin: -0.12, aiStart: 5, defend: 1.3, attacks: 1, upgrade: 1.6, bias: 1.4 },
+    { name: '簡單', think: 1.5, margin: 0.25, aiStart: -4, defend: 0.6, attacks: 0, upgrade: 0.3, bias: 0.5, aiGrow: 1,
+      note: 'AI 反應慢、少啲主動攻擊、開局兵少' },
+    { name: '普通', think: 1, margin: 0, aiStart: 0, defend: 1, attacks: 0, upgrade: 1, bias: 1, aiGrow: 1,
+      note: '標準難度' },
+    { name: '困難', think: 0.7, margin: -0.12, aiStart: 5, defend: 1.3, attacks: 1, upgrade: 1.6, bias: 1.4, aiGrow: 1.3,
+      note: 'AI 更醒、更進取、開局兵多，敵人加兵快 30%' },
   ];
   const capOf = (b) => LVL_CAP[b.lvl - 1];
+  // troops / second; on Hard, enemy (AI) bases grow faster
+  const growRate = (b) => GROWTH * b.size * LVL_GROW[b.lvl - 1] * (b.kind === 'barracks' ? 2 : 1)
+    * (b.owner >= 2 && !demo ? cfg.aiGrow : 1);
 
   // ---------------------------------------------------------------- storage
   const store = {
@@ -173,6 +179,7 @@
       attacks: (lv >= 7 ? 2 : 1) + D.attacks,
       consolidate: lv >= 3 || d === 2,
       upgrade: Math.min(0.9, (lv >= 4 ? 0.25 : 0.08) * D.upgrade),
+      aiGrow: D.aiGrow, // growth multiplier for enemy bases
     };
   }
   const parTime = (nBases) => 25 + nBases * 5; // game seconds for 3 stars
@@ -622,7 +629,7 @@
       if (b.owner === NEUTRAL) continue;
       const cap = capOf(b);
       if (b.troops < cap) {
-        b.grow += dt * GROWTH * b.size * LVL_GROW[b.lvl - 1] * (b.kind === 'barracks' ? 2 : 1);
+        b.grow += dt * growRate(b);
         if (b.grow >= 1) { const n = Math.floor(b.grow); b.troops = Math.min(cap, b.troops + n); b.grow -= n; }
       } else b.grow = 0;
     }
@@ -762,7 +769,7 @@
         const d0 = P(srcs[0]).d[tid];
         let def = t.troops;
         if (t.owner !== NEUTRAL) {
-          const rate = t.size * GROWTH * LVL_GROW[t.lvl - 1] * (t.kind === 'barracks' ? 2 : 1);
+          const rate = growRate(t);
           def = Math.min(capOf(t), def + (d0 / UNIT_SPEED) * rate) + inc[tid][t.owner];
         }
         let others = 0;
@@ -1451,6 +1458,7 @@
     $('btnPlay').textContent = unlocked > 1 ? `繼續 第 ${unlocked} 關` : '開始';
     $('btnMute').textContent = muted ? '🔇 聲音：關' : '🔊 聲音：開';
     for (const b of $('diffSeg').children) b.classList.toggle('on', +b.dataset.d === diff);
+    $('diffNote').textContent = DIFFS[diff].note;
     const grid = $('lvlGrid');
     const total = Math.max(15, Math.ceil((unlocked + 3) / 5) * 5);
     let html = '';
