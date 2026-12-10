@@ -27,7 +27,7 @@
   const LANE = 6;
   const GROWTH = 0.95;        // troops / second for a size-1 base
   const CAP = 40;             // max troops in any base
-  const HOLD_TIME = 3;        // seconds holding on a target to turn a send into an auto route
+  const HOLD_TIME = 1;        // seconds holding on a target to turn a send into an auto route
   const MIN_EDGE = 10;        // shared border length for two territories to count as neighbours
 
   // ---------------------------------------------------------------- storage
@@ -974,7 +974,7 @@
     }
 
     // hold-to-auto progress ring
-    if (hold.t && hold.time > 0.2) {
+    if (hold.t && hold.time > 0.15) {
       const t = hold.t, k = Math.min(1, hold.time / HOLD_TIME);
       ctx.beginPath();
       ctx.arc(t.x, t.y, t.r + 15, 0, TAU);
@@ -988,7 +988,7 @@
       ctx.stroke();
       ctx.fillStyle = '#fff';
       ctx.font = '800 13px system-ui,-apple-system,sans-serif';
-      ctx.fillText('自動 ' + Math.ceil(HOLD_TIME - hold.time) + '', t.x, t.y - t.r - 28);
+      ctx.fillText('自動', t.x, t.y - t.r - 28);
     }
 
     // fx
