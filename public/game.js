@@ -18,16 +18,17 @@
   ];
   const NEUTRAL = 0, PLAYER = 1;
   const BG = '#0b1220';
-  const CAP = 40;             // max troops in any base
   const SHORT = 520;          // world size of the screen's short side
-  const UNIT_SPEED = 100;     // world units / second
+  const UNIT_SPEED = 95;      // world units / second
   const UNIT_R = 4.3;
   const HIT_D = 8;            // enemy units closer than this annihilate
   const EMIT_INTERVAL = 0.075;
   const EMIT_WAVE = 3;
-  const LANE = 6.5;
+  const LANE = 6;
   const GROWTH = 0.95;        // troops / second for a size-1 base
-  const MIN_EDGE = 10;        // shared border length that counts as "adjacent"
+  const CAP = 40;             // max troops in any base
+  const HOLD_TIME = 3;        // seconds holding on a target to turn a send into an auto route
+  const MIN_EDGE = 10;        // shared border length for two territories to count as neighbours
 
   // ---------------------------------------------------------------- storage
   const store = {
@@ -74,17 +75,16 @@
       return poly;
     });
   }
-  // Two cells are neighbours when they share a border edge of real length.
-  function cellAdjacency(pts, cells) {
+  // two cells are neighbours when they share a border of at least MIN_EDGE
+  function siteAdjacency(pts, cells) {
     const adj = pts.map(() => []);
     for (let i = 0; i < pts.length; i++) {
       const poly = cells[i], s = pts[i];
       if (poly.length < 3) continue;
       for (let j = i + 1; j < pts.length; j++) {
-        if (cells[j].length < 3) continue;
         const o = pts[j];
         const a = o.x - s.x, b = o.y - s.y, c = (o.x * o.x + o.y * o.y - s.x * s.x - s.y * s.y) / 2;
-        const nrm = Math.hypot(a, b);
+        const nrm = Math.hypot(a, b) || 1;
         const on = poly.filter((v) => Math.abs(a * v[0] + b * v[1] - c) / nrm < 0.05);
         if (on.length < 2) continue;
         let L = 0;
@@ -122,7 +122,6 @@
     return {
       ais,
       bases: Math.min(8 + Math.round(lv * 1.25) + ais, 32),
-      mountains: lv <= 1 ? 0 : Math.min(1 + Math.floor(lv / 2), 6),
       playerStart: 15,
       aiStart: Math.round(14 + Math.min(lv, 25) * 0.5),
       neutralMin: 3 + Math.min(lv, 20) * 0.25,
@@ -141,19 +140,19 @@
   let W = SHORT, H = SHORT * 1.6;
   let sites = [], bases = [], mountains = [], roads = [];
   let units = [], orders = [], routes = [], fx = [], ais = [];
-  let inflightOwn = [];
+  let ownInc = new Int32Array(0); // units heading to a base that already belongs to their owner
   let cfg = levelConfig(1);
   let state = 'menu';            // menu | play | pause | over
   let demo = true;
-  let level = 1, speed = 1, elapsed = 0;
-  let autoMode = false;
+  let level = 1, speed = 1, elapsed = 0, realTime = 0;
   let DPR = 1;
   const view = { scale: 1, ox: 0, oy: 0 };
 
   // input
-  let sel = [], dragging = false, tapSel = false, moved = false, activePointer = null;
-  let pointer = null, hover = null, downPos = null;
-  let hintVisible = false;
+  let sel = [], selP = null, dragging = false, tapSel = false, moved = false, activePointer = null;
+  let pointer = null, hover = null, downPos = null, holdDone = false;
+  const hold = { t: null, time: 0 };
+  let hintVisible = false, routeTipShown = false;
 
   // ---------------------------------------------------------------- map generation
   function availArea() {
@@ -162,13 +161,29 @@
     return { x: 10, y: top, w: cw - 20, h: Math.max(120, ch - top - 14) };
   }
 
-  function genMap(seed, nLand, nMount, aspect) {
+  function landConnected(land, mount, adj) {
+    let start = -1, total = 0;
+    for (let i = 0; i < land.length; i++) if (land[i] && !mount[i]) { total++; if (start < 0) start = i; }
+    if (start < 0) return false;
+    const seen = new Uint8Array(land.length);
+    const stack = [start];
+    seen[start] = 1;
+    let c = 0;
+    while (stack.length) {
+      const u = stack.pop(); c++;
+      for (const v of adj[u]) if (!seen[v] && land[v] && !mount[v]) { seen[v] = 1; stack.push(v); }
+    }
+    return c === total;
+  }
+
+  function genMap(seed, nLand, aspect) {
     const R = mulberry32(seed);
     if (aspect >= 1) { W = SHORT; H = Math.round(SHORT * clamp(aspect, 1, 2)); }
     else { H = SHORT; W = Math.round(SHORT * clamp(1 / aspect, 1, 2)); }
 
+    const nMount = Math.max(1, Math.round(nLand * 0.15));
     const want = nLand + nMount;
-    const nTotal = Math.round(want * 1.75) + 6;
+    const nTotal = Math.round(want * 1.7) + 6;
     const pts = [];
     // best-candidate sampling: evenly spread points
     for (let i = 0; i < nTotal; i++) {
@@ -187,10 +202,7 @@
         if (c.length >= 3) { const ce = polyCentroid(c); if (ce) { pts[i].x = ce.x; pts[i].y = ce.y; } }
       });
     }
-    const cells = voronoi(pts, W, H);
-    const adj = cellAdjacency(pts, cells);
-
-    // blobby continent score
+    // blobby continent shape score
     const ph = [R() * TAU, R() * TAU, R() * TAU];
     for (const p of pts) {
       const dx = (p.x - W / 2) / (W / 2), dy = (p.y - H / 2) / (H / 2);
@@ -198,43 +210,37 @@
       const wob = 0.18 * Math.sin(ang * 2 + ph[0]) + 0.12 * Math.sin(ang * 3 + ph[1]) + 0.08 * Math.sin(ang * 5 + ph[2]);
       p.score = 1 - Math.hypot(dx, dy) + wob + R() * 0.22;
     }
-    // grow one connected landmass from the best cell
+    const cells = voronoi(pts, W, H);
+    const adj = siteAdjacency(pts, cells);
     const n = pts.length;
-    const isLand = new Uint8Array(n), isMount = new Uint8Array(n);
-    let start = -1;
-    for (let i = 0; i < n; i++) if (cells[i].length >= 3 && (start < 0 || pts[i].score > pts[start].score)) start = i;
-    isLand[start] = 1;
-    for (let count = 1; count < want; count++) {
+
+    // grow ONE connected landmass from the best cell
+    const land = new Uint8Array(n);
+    let s0 = -1;
+    for (let i = 0; i < n; i++) if (cells[i].length >= 3 && (s0 < 0 || pts[i].score > pts[s0].score)) s0 = i;
+    land[s0] = 1;
+    let count = 1;
+    while (count < want) {
       let best = -1;
       for (let i = 0; i < n; i++) {
-        if (isLand[i] || cells[i].length < 3 || !adj[i].some((j) => isLand[j])) continue;
+        if (land[i] || cells[i].length < 3 || !adj[i].some((j) => land[j])) continue;
         if (best < 0 || pts[i].score > pts[best].score) best = i;
       }
       if (best < 0) break;
-      isLand[best] = 1;
+      land[best] = 1; count++;
     }
-    // sprinkle impassable mountains, never splitting the land in two
-    const connected = () => {
-      let s = -1, total = 0;
-      for (let i = 0; i < n; i++) if (isLand[i] && !isMount[i]) { total++; if (s < 0) s = i; }
-      const seen = new Uint8Array(n), q = [s];
-      seen[s] = 1;
-      let c = 0;
-      while (q.length) {
-        const u = q.pop(); c++;
-        for (const v of adj[u]) if (!seen[v] && isLand[v] && !isMount[v]) { seen[v] = 1; q.push(v); }
-      }
-      return c === total;
-    };
+
+    // mountains: impassable cells that never split the map in two
+    const mount = new Uint8Array(n);
     const cand = [];
-    for (let i = 0; i < n; i++) if (isLand[i] && adj[i].filter((j) => isLand[j]).length >= 4) cand.push(i);
+    for (let i = 0; i < n; i++) if (land[i] && adj[i].filter((j) => land[j]).length >= 3) cand.push(i);
     for (let i = cand.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [cand[i], cand[j]] = [cand[j], cand[i]]; }
-    let mCount = 0;
+    let mc = 0;
     for (const i of cand) {
-      if (mCount >= nMount) break;
-      if (adj[i].some((j) => isMount[j])) continue; // keep mountains apart
-      isMount[i] = 1;
-      if (connected()) mCount++; else isMount[i] = 0;
+      if (mc >= nMount) break;
+      if (adj[i].some((j) => mount[j])) continue;
+      mount[i] = 1;
+      if (landConnected(land, mount, adj)) mc++; else mount[i] = 0;
     }
 
     sites = pts;
@@ -242,17 +248,18 @@
     let areaSum = 0;
     pts.forEach((p, i) => {
       p.base = -1;
-      if (!isLand[i]) return;
+      if (!land[i]) return;
       const poly = cells[i];
       const area = polyArea(poly);
-      if (isMount[i]) {
+      if (mount[i]) {
         const c = polyCentroid(poly) || p;
-        mountains.push({ path: polyPath(poly), x: c.x, y: c.y, s: Math.sqrt(area) * 0.2 });
+        mountains.push({ path: polyPath(poly), x: c.x, y: c.y, s: Math.sqrt(area) });
         return;
       }
       areaSum += area;
       p.base = bases.length;
-      bases.push({ id: bases.length, site: i, x: p.x, y: p.y, area, path: polyPath(poly), owner: NEUTRAL, troops: 0, grow: 0, flash: 0, hit: 0, adj: [] });
+      bases.push({ id: bases.length, site: i, x: p.x, y: p.y, area, path: polyPath(poly), adj: [],
+        owner: NEUTRAL, troops: 0, grow: 0, flash: 0, hit: 0 });
     });
     const avg = areaSum / bases.length;
     for (const b of bases) {
@@ -261,10 +268,11 @@
       for (const j of adj[b.site]) {
         const o = pts[j].base;
         if (o < 0) continue;
-        b.adj.push([o, dist(b, bases[o])]);
+        b.adj.push(o);
         if (o > b.id) roads.push([b, bases[o]]);
       }
     }
+    ownInc = new Int32Array(bases.length);
     return R;
   }
 
@@ -295,33 +303,6 @@
     });
   }
 
-  // ---------------------------------------------------------------- pathfinding
-  // Shortest paths from src that only pass THROUGH bases owned by `owner`.
-  // Any base next to that territory can be the final target.
-  function pathsFrom(src, owner) {
-    const n = bases.length;
-    const d = new Float64Array(n).fill(Infinity), prev = new Int16Array(n).fill(-1), done = new Uint8Array(n);
-    d[src.id] = 0;
-    for (;;) {
-      let u = -1, best = Infinity;
-      for (let i = 0; i < n; i++) if (!done[i] && d[i] < best) { best = d[i]; u = i; }
-      if (u < 0) break;
-      done[u] = 1;
-      if (u !== src.id && bases[u].owner !== owner) continue; // can't pass through
-      for (const [v, w] of bases[u].adj) {
-        const nd = d[u] + w;
-        if (nd < d[v]) { d[v] = nd; prev[v] = u; }
-      }
-    }
-    return { d, prev };
-  }
-  function pathTo(P, target) {
-    if (!(P.d[target.id] < Infinity) || P.d[target.id] === 0) return null;
-    const path = [];
-    for (let v = target.id; v !== -1; v = P.prev[v]) path.push(v);
-    return path.reverse();
-  }
-
   // ---------------------------------------------------------------- game setup
   function startLevel(lv, isDemo) {
     demo = !!isDemo;
@@ -330,10 +311,10 @@
     const nAI = demo ? 3 : cfg.ais;
     const a = availArea();
     const seed = demo ? (Math.random() * 1e9) | 0 : lv * 7919 + 1013;
-    const R = genMap(seed, cfg.bases, cfg.mountains, a.h / a.w);
+    const R = genMap(seed, cfg.bases, a.h / a.w);
     assignStarts(R, nAI);
     units = []; orders = []; routes = []; fx = [];
-    sel = []; dragging = false; tapSel = false; hover = null; activePointer = null;
+    clearInput();
     elapsed = 0;
     ais = [];
     for (let id = demo ? 1 : 2; id <= nAI + 1; id++) ais.push({ id, t: 1.2 + Math.random() * 1.5 });
@@ -345,6 +326,11 @@
       showHint(lv <= 2);
       state = 'play';
     }
+  }
+
+  function clearInput() {
+    sel = []; selP = null; dragging = false; tapSel = false; moved = false;
+    hover = null; activePointer = null; hold.t = null; hold.time = 0;
   }
 
   function computeView() {
@@ -363,32 +349,64 @@
     computeView();
   }
 
+  // ---------------------------------------------------------------- pathing
+  // Troops may only step into a neighbouring territory. They can walk through
+  // any number of their own territories to reach it (Dijkstra over the map).
+  function pathsFrom(src, owner) {
+    const n = bases.length;
+    const d = new Float64Array(n).fill(Infinity);
+    const prev = new Int16Array(n).fill(-1);
+    const done = new Uint8Array(n);
+    d[src.id] = 0;
+    for (;;) {
+      let u = -1, best = Infinity;
+      for (let i = 0; i < n; i++) if (!done[i] && d[i] < best) { best = d[i]; u = i; }
+      if (u < 0) break;
+      done[u] = 1;
+      const bu = bases[u];
+      if (u !== src.id && bu.owner !== owner) continue; // enemy / neutral: can be reached, not passed
+      for (const v of bu.adj) {
+        const nd = d[u] + dist(bu, bases[v]);
+        if (nd < d[v]) { d[v] = nd; prev[v] = u; }
+      }
+    }
+    return { d, prev };
+  }
+  function pathTo(P, tid) {
+    if (P.d[tid] === Infinity) return null;
+    const p = [];
+    for (let v = tid; v !== -1; v = P.prev[v]) p.push(v);
+    p.reverse();
+    return p.length >= 2 ? p : null;
+  }
+
   // ---------------------------------------------------------------- simulation
   function issueOrder(from, to, count, owner) {
     if (count <= 0 || from === to) return;
     orders.push({ from: from.id, to: to.id, owner, remaining: count, timer: 0 });
   }
 
-  function legEnd(u) {
-    return u.i === u.path.length - 2 ? Math.max(0.5, 1 - (bases[u.path[u.i + 1]].r * 0.5) / u.len) : 1;
-  }
   function placeUnit(u) {
     const a = bases[u.path[u.i]], b = bases[u.path[u.i + 1]];
     const ux = (b.x - a.x) / u.len, uy = (b.y - a.y) / u.len;
-    const f = Math.min(1, Math.sin(Math.PI * Math.min(u.t, 1)) * 2.5) * u.off; // lanes meet at bases
+    const f = Math.min(1, Math.sin(Math.PI * clamp(u.t, 0, 1)) * 2.5) * u.off; // lanes merge at each base
     u.x = a.x + ux * u.len * u.t - uy * f;
     u.y = a.y + uy * u.len * u.t + ux * f;
+  }
+  function legEnd(u) {
+    if (u.i < u.path.length - 2) return 1;
+    return Math.max(0.5, 1 - (bases[u.path[u.i + 1]].r * 0.5) / u.len);
   }
   function spawnUnit(path, owner, off) {
     const a = bases[path[0]], b = bases[path[1]];
     const len = dist(a, b) || 1;
-    const u = { path, i: 0, len, t: Math.min(0.45, (a.r * 0.9) / len), off, owner, to: path[path.length - 1], x: a.x, y: a.y, dead: false };
+    const u = { path, i: 0, len, t: Math.min(0.4, (a.r * 0.9) / len), owner, off, to: path[path.length - 1], x: 0, y: 0, dead: false };
     placeUnit(u);
     units.push(u);
   }
-  // Emit one wave from src toward tgt. Returns units sent, or -1 if no legal path.
+  // returns units sent, or -1 when the target can't be reached
   function emitWave(src, tgt, owner, max) {
-    const path = pathTo(pathsFrom(src, owner), tgt);
+    const path = pathTo(pathsFrom(src, owner), tgt.id);
     if (!path) return -1;
     const n = Math.min(EMIT_WAVE, max, src.troops);
     for (let k = 0; k < n; k++) spawnUnit(path, owner, (k - (n - 1) / 2) * LANE);
@@ -397,7 +415,7 @@
   }
 
   function arrive(u, b) {
-    if (b.owner === u.owner) { b.troops = Math.min(CAP, b.troops + 1); return; }
+    if (b.owner === u.owner) { if (b.troops < CAP) b.troops++; return; }
     b.troops--;
     b.hit = 0.12;
     if (b.troops < 0) {
@@ -458,12 +476,11 @@
       if (b.owner === NEUTRAL) continue;
       if (b.troops < CAP) {
         b.grow += dt * GROWTH * b.size;
-        if (b.grow >= 1) { const k = Math.floor(b.grow); b.troops = Math.min(CAP, b.troops + k); b.grow -= k; }
+        if (b.grow >= 1) { const n = Math.floor(b.grow); b.troops = Math.min(CAP, b.troops + n); b.grow -= n; }
       } else b.grow = 0;
     }
-    // friendly units already heading to each base (so routes don't overfill)
-    inflightOwn = new Array(bases.length).fill(0);
-    for (const u of units) if (bases[u.to].owner === u.owner) inflightOwn[u.to]++;
+    ownInc.fill(0);
+    for (const u of units) if (bases[u.to].owner === u.owner) ownInc[u.to]++;
 
     // one-shot orders -> streams of units
     for (let i = orders.length - 1; i >= 0; i--) {
@@ -471,9 +488,9 @@
       if (b.owner !== o.owner) { orders.splice(i, 1); continue; }
       o.timer -= dt;
       while (o.timer <= 0 && o.remaining > 0 && b.troops > 0) {
-        const k = emitWave(b, bases[o.to], o.owner, o.remaining);
-        if (k < 0) { o.remaining = 0; break; }
-        o.remaining -= k; o.timer += EMIT_INTERVAL;
+        const n = emitWave(b, bases[o.to], o.owner, o.remaining);
+        if (n < 0) { o.remaining = 0; break; }
+        o.remaining -= n; o.timer += EMIT_INTERVAL;
       }
       if (o.remaining <= 0 || b.troops <= 0) orders.splice(i, 1);
     }
@@ -483,24 +500,24 @@
       if (b.owner !== r.owner) { routes.splice(i, 1); continue; }
       r.timer -= dt;
       if (r.timer > 0 || b.troops <= 0) continue;
-      const room = t.owner === r.owner ? CAP - t.troops - inflightOwn[t.id] : Infinity;
-      if (room <= 0) { r.timer = 0.2; continue; }
-      const k = emitWave(b, t, r.owner, room);
-      r.ok = k >= 0;
-      if (k > 0) inflightOwn[t.id] += t.owner === r.owner ? k : 0;
-      r.timer = r.ok ? EMIT_INTERVAL : 0.3;
+      let room = EMIT_WAVE;
+      if (t.owner === r.owner) room = Math.min(room, CAP - t.troops - ownInc[t.id]);
+      if (room <= 0) { r.timer = 0.2; continue; } // target is full: wait
+      const n = emitWave(b, t, r.owner, room);
+      r.blocked = n < 0;
+      r.timer = n < 0 ? 0.3 : EMIT_INTERVAL;
+      if (n > 0) ownInc[t.id] += t.owner === r.owner ? n : 0;
     }
-    // move units along their road
+    // move units along their paths
     for (const u of units) {
       u.t += (UNIT_SPEED * dt) / u.len;
       if (u.t >= legEnd(u)) {
         const b = bases[u.path[u.i + 1]];
-        // final stop, or a waypoint that is no longer ours -> fight it there
         if (u.i === u.path.length - 2 || b.owner !== u.owner) { u.dead = true; arrive(u, b); continue; }
         const over = (u.t - 1) * u.len;
         u.i++;
         u.len = dist(b, bases[u.path[u.i + 1]]) || 1;
-        u.t = Math.max(0, over) / u.len;
+        u.t = over / u.len;
       }
       placeUnit(u);
     }
@@ -555,7 +572,7 @@
     const cache = new Map();
     const P = (s) => { let p = cache.get(s.id); if (!p) cache.set(s.id, (p = pathsFrom(s, id))); return p; };
     const send = (s, t, n) => { if (n > 0) { issueOrder(s, t, n, id); busy.add(s.id); } };
-    const isFront = (b) => b.adj.some(([v]) => bases[v].owner !== id);
+    const isFront = (b) => b.adj.some((v) => bases[v].owner !== id);
 
     // 1. defend threatened bases
     if (Math.random() < cfg.defend) {
@@ -581,9 +598,9 @@
       }
     }
 
-    // 2. attack / expand into neighbouring territory
+    // 2. attack a neighbouring territory
     const frontier = new Set();
-    for (const m of mine) for (const [v] of m.adj) if (bases[v].owner !== id) frontier.add(v);
+    for (const m of mine) for (const v of m.adj) if (bases[v].owner !== id) frontier.add(v);
     for (let attack = 0; attack < cfg.attacks; attack++) {
       let best = null;
       for (const tid of frontier) {
@@ -595,10 +612,10 @@
         if (!srcs.length) continue;
         const d0 = P(srcs[0]).d[tid];
         let def = t.troops;
-        if (t.owner !== NEUTRAL) def = Math.min(CAP, def + (d0 / UNIT_SPEED) * t.size * GROWTH) + inc[t.id][t.owner];
+        if (t.owner !== NEUTRAL) def = Math.min(CAP, def + (d0 / UNIT_SPEED) * t.size * GROWTH) + inc[tid][t.owner];
         let others = 0;
-        for (let k = 1; k < OWNERS.length; k++) if (k !== id && k !== t.owner) others += inc[t.id][k];
-        def -= others * 0.5 + inc[t.id][id];
+        for (let k = 1; k < OWNERS.length; k++) if (k !== id && k !== t.owner) others += inc[tid][k];
+        def -= others * 0.5 + inc[tid][id];
         const need = Math.ceil(def * cfg.margin + 2);
         if (need <= 0) continue;
         let sum = 0;
@@ -619,14 +636,13 @@
       frontier.delete(best.t.id);
     }
 
-    // 3. push surplus from safe back-line bases to the front
+    // 3. move surplus from safe back-line bases to the front
     if (!cfg.consolidate) return;
     for (const m of mine) {
       if (busy.has(m.id) || m.troops < CAP * 0.7 || isFront(m)) continue;
       let best = null, bd = Infinity;
       for (const f of mine) {
-        if (f === m || !isFront(f)) continue;
-        if (CAP - f.troops - inc[f.id][id] < 6) continue;
+        if (f === m || !isFront(f) || CAP - f.troops - inc[f.id][id] < 5) continue;
         const d = P(m).d[f.id];
         if (d < bd) { bd = d; best = f; }
       }
@@ -635,32 +651,40 @@
   }
 
   // ---------------------------------------------------------------- player commands
-  function canReach(src, target) {
-    return pathTo(pathsFrom(src, PLAYER), target) !== null;
-  }
-  function deny(target) {
-    fx.push({ kind: 'deny', x: target.x, y: target.y, r: target.r, t: 0, life: 0.5 });
-    sfx('deny');
-    toast('只可以攻打同你地盤相連嘅格');
-  }
-
-  function command(sources, target) {
-    const ok = sources.filter((s) => s !== target && s.owner === PLAYER && canReach(s, target));
-    if (!ok.length) { if (sources.some((s) => s !== target)) deny(target); return; }
-    for (const s of ok) {
+  function playerCommand(sources, target, auto) {
+    let any = false, full = false;
+    for (const s of sources) {
+      if (s === target || s.owner !== PLAYER) continue;
+      if (!pathTo(pathsFrom(s, PLAYER), target.id)) continue;
+      if (auto) {
+        orders = orders.filter((o) => !(o.from === s.id && o.owner === PLAYER));
+        routes = routes.filter((r) => r.from !== s.id);
+        routes.push({ from: s.id, to: target.id, owner: PLAYER, timer: 0, blocked: false });
+        any = true;
+        continue;
+      }
+      let n = s.troops;
+      if (target.owner === PLAYER) n = Math.min(n, Math.max(0, CAP - target.troops - ownInc[target.id]));
+      if (n <= 0) { full = full || s.troops > 0; continue; }
       orders = orders.filter((o) => !(o.from === s.id && o.owner === PLAYER));
       routes = routes.filter((r) => r.from !== s.id);
-      if (autoMode) {
-        routes.push({ from: s.id, to: target.id, owner: PLAYER, timer: 0, ok: true });
-      } else {
-        let n = s.troops;
-        if (target.owner === PLAYER) n = Math.min(n, Math.max(0, CAP - target.troops - inflightOwn[target.id]));
-        issueOrder(s, target, n, PLAYER);
-      }
+      issueOrder(s, target, n, PLAYER);
+      any = true;
     }
-    sfx('send');
-    buzz(8);
-    if (hintVisible) showHint(false);
+    if (any) {
+      sfx(auto ? 'route' : 'send');
+      buzz(auto ? [20, 40, 20] : 8);
+      if (hintVisible) showHint(false);
+      if (auto) {
+        fx.push({ kind: 'ring', x: target.x, y: target.y, r: target.r, t: 0, life: 0.6, color: '#bfdbfe' });
+        if (!routeTipShown) { toast('⟳ 自動送兵已開啟　撳一下出發基地可以取消'); routeTipShown = true; }
+      }
+    } else {
+      fx.push({ kind: 'ring', x: target.x, y: target.y, r: target.r, t: 0, life: 0.5, color: '#f87171' });
+      sfx('deny');
+      toast(full ? `目標已滿 ${CAP}` : '只可以攻打同你地盤相連嘅格');
+    }
+    return any;
   }
 
   // ---------------------------------------------------------------- input
@@ -688,6 +712,12 @@
     }
     return best && best.base >= 0 ? bases[best.base] : null;
   }
+  // can any selected base reach t?
+  function selCanReach(t) {
+    if (!t || !selP) return false;
+    for (let i = 0; i < sel.length; i++) if (sel[i] !== t && selP[i].d[t.id] < Infinity) return true;
+    return false;
+  }
 
   canvas.addEventListener('pointerdown', (e) => {
     if (state !== 'play' || activePointer !== null) return;
@@ -695,15 +725,14 @@
     activePointer = e.pointerId;
     try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     const p = toWorld(e);
-    pointer = p; moved = false; downPos = { x: e.clientX, y: e.clientY };
+    pointer = p; moved = false; holdDone = false; downPos = { x: e.clientX, y: e.clientY };
     const b = baseAtRegion(p);
 
     if (tapSel && sel.length) {
-      // second tap of tap-mode
+      // second tap: aim at b (release = send once, hold 3s = auto)
       tapSel = false;
-      if (b && !(sel.length === 1 && sel[0] === b)) command(sel, b);
-      sel = [];
-      dragging = false;
+      if (!b || (sel.length === 1 && sel[0] === b)) { sel = []; return; }
+      dragging = true; moved = true; hover = b;
       return;
     }
     sel = [];
@@ -716,7 +745,7 @@
     if (!moved && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 10) moved = true;
     if (!moved) return;
     const near = baseNear(pointer, 1.15);
-    if (near && near.owner === PLAYER && !sel.includes(near)) { sel.push(near); sfx('tick'); }
+    if (near && near.owner === PLAYER && !sel.includes(near) && near !== hold.t) { sel.push(near); sfx('tick'); }
     hover = baseAtRegion(pointer);
   });
 
@@ -725,61 +754,41 @@
     activePointer = null;
     if (!dragging) return;
     dragging = false;
+    if (holdDone) { holdDone = false; return; } // auto route already made while holding
     if (!moved) {
-      // tap on own base: cancel its auto route, or start tap-to-target
+      // tap on own base: cancel its auto route, or select it for tap-to-send
       const b = sel[0];
+      if (!b) return;
       const ri = routes.findIndex((r) => r.from === b.id);
-      if (ri >= 0) {
-        routes.splice(ri, 1);
-        sel = [];
-        sfx('tick');
-        toast('已取消自動送兵');
-      } else tapSel = true;
-      hover = null;
+      if (ri >= 0) { routes.splice(ri, 1); sel = []; sfx('tick'); toast('已取消自動送兵'); return; }
+      tapSel = true; hover = null;
       return;
     }
     const t = e.type === 'pointercancel' ? null : baseAtRegion(toWorld(e));
-    if (t) command(sel, t);
-    sel = []; hover = null;
+    if (t && !(sel.length === 1 && sel[0] === t)) playerCommand(sel, t, false);
+    sel = []; hover = null; hold.t = null; hold.time = 0;
   }
   canvas.addEventListener('pointerup', pointerEnd);
   canvas.addEventListener('pointercancel', pointerEnd);
   document.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('gesturestart', (e) => e.preventDefault());
 
-  // ---------------------------------------------------------------- rendering
-  function strokePath(ids, startOff, endOff, arrow) {
-    const pts = ids.map((i) => bases[i]);
-    const a = pts[0], b = pts[1];
-    let L = dist(a, b) || 1;
-    ctx.beginPath();
-    ctx.moveTo(a.x + ((b.x - a.x) / L) * startOff, a.y + ((b.y - a.y) / L) * startOff);
-    for (let k = 1; k < pts.length - 1; k++) ctx.lineTo(pts[k].x, pts[k].y);
-    const p = pts[pts.length - 2], q = pts[pts.length - 1];
-    L = dist(p, q) || 1;
-    const ux = (q.x - p.x) / L, uy = (q.y - p.y) / L;
-    const ex = q.x - ux * endOff, ey = q.y - uy * endOff;
-    ctx.lineTo(ex - (arrow ? ux * 10 : 0), ey - (arrow ? uy * 10 : 0));
-    ctx.stroke();
-    if (arrow) {
-      ctx.beginPath();
-      ctx.moveTo(ex, ey);
-      ctx.lineTo(ex - ux * 16 - uy * 10, ey - uy * 16 + ux * 10);
-      ctx.lineTo(ex - ux * 16 + uy * 10, ey - uy * 16 - ux * 10);
-      ctx.closePath();
-      ctx.fill();
+  // holding the finger on a target fills a ring; full ring = auto route
+  function updateHold(realDt) {
+    selP = sel.length ? sel.map((s) => pathsFrom(s, PLAYER)) : null;
+    const t = state === 'play' && dragging && moved ? hover : null;
+    if (!t || !selCanReach(t)) { hold.t = null; hold.time = 0; return; }
+    if (hold.t !== t) { hold.t = t; hold.time = 0; }
+    hold.time += realDt;
+    if (hold.time >= HOLD_TIME) {
+      playerCommand(sel, t, true);
+      holdDone = true;
+      dragging = false;
+      sel = []; selP = null; hover = null; hold.t = null; hold.time = 0;
     }
   }
-  function straightArrow(a, b, startOff, endOff) {
-    const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy);
-    if (L < startOff + endOff + 8) return;
-    const ux = dx / L, uy = dy / L;
-    ctx.beginPath();
-    ctx.moveTo(a.x + ux * startOff, a.y + uy * startOff);
-    ctx.lineTo(b.x - ux * endOff, b.y - uy * endOff);
-    ctx.stroke();
-  }
 
+  // ---------------------------------------------------------------- rendering
   function render() {
     const cw = window.innerWidth, ch = window.innerHeight;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -811,83 +820,79 @@
         ctx.globalAlpha = 1;
       }
     }
-    // mountains (impassable)
-    for (const m of mountains) {
-      ctx.fillStyle = '#3a3430';
-      ctx.fill(m.path);
-      drawPeak(m.x - m.s * 0.55, m.y + m.s * 0.35, m.s * 0.8);
-      drawPeak(m.x + m.s * 0.45, m.y + m.s * 0.45, m.s * 0.62);
-    }
+    ctx.fillStyle = '#3a332d';
+    for (const m of mountains) ctx.fill(m.path);
     ctx.strokeStyle = BG;
     ctx.lineWidth = 5;
     for (const b of bases) ctx.stroke(b.path);
     for (const m of mountains) ctx.stroke(m.path);
+    for (const m of mountains) drawMountain(m);
 
     // roads between neighbouring territories
-    ctx.strokeStyle = 'rgba(255,255,255,.09)';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(255,255,255,.10)';
+    ctx.lineWidth = 2;
     ctx.beginPath();
     for (const [a, b] of roads) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
     ctx.stroke();
 
-    // player's auto routes
-    if (routes.length) {
-      ctx.setLineDash([2, 12]);
-      ctx.lineDashOffset = -elapsed * 40;
-      ctx.lineWidth = 5;
-      for (const r of routes) {
-        if (r.owner !== PLAYER) continue;
-        const path = pathTo(pathsFrom(bases[r.from], PLAYER), bases[r.to]);
-        ctx.strokeStyle = path ? 'rgba(147,197,253,.9)' : 'rgba(248,113,113,.7)';
-        if (path) strokePath(path, bases[r.from].r + 3, bases[r.to].r + 3, false);
-        else straightArrow(bases[r.from], bases[r.to], bases[r.from].r + 3, bases[r.to].r + 3);
-      }
+    // auto routes
+    for (const r of routes) {
+      const a = bases[r.from], t = bases[r.to];
+      const path = pathTo(pathsFrom(a, r.owner), t.id);
+      ctx.setLineDash([10, 8]);
+      ctx.lineDashOffset = -realTime * 40;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = path ? 'rgba(191,219,254,.85)' : 'rgba(248,113,113,.7)';
+      ctx.beginPath();
+      if (path) path.forEach((id, k) => (k ? ctx.lineTo(bases[id].x, bases[id].y) : ctx.moveTo(bases[id].x, bases[id].y)));
+      else { ctx.moveTo(a.x, a.y); ctx.lineTo(t.x, t.y); }
+      ctx.stroke();
       ctx.setLineDash([]);
     }
 
-    // selection: legal targets, drag arrows
+    // selection: rings on targets you can reach, preview arrows
     if (state === 'play' && sel.length) {
-      const Ps = sel.map((b) => pathsFrom(b, PLAYER));
-      // ring every enemy / neutral base that can be attacked from here
+      ctx.strokeStyle = 'rgba(255,255,255,.45)';
       ctx.lineWidth = 2;
-      ctx.strokeStyle = 'rgba(255,255,255,.55)';
       for (const b of bases) {
-        if (b.owner === PLAYER) continue;
-        if (Ps.some((P) => P.d[b.id] < Infinity)) {
-          ctx.beginPath();
-          ctx.arc(b.x, b.y, b.r + 6 + Math.sin(elapsed * 6) * 1.5, 0, TAU);
-          ctx.stroke();
-        }
+        if (b.owner === PLAYER || !selCanReach(b)) continue;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r + 6, 0, TAU);
+        ctx.stroke();
       }
       if (dragging && moved) {
         const target = hover && !(sel.length === 1 && hover === sel[0]) ? hover : null;
-        const col = autoMode ? 'rgba(147,197,253,.95)' : 'rgba(255,255,255,.85)';
+        const ok = target && selCanReach(target);
         ctx.lineWidth = 5;
-        let anyOk = false;
-        sel.forEach((b, k) => {
-          if (b === target) return;
-          const path = target ? pathTo(Ps[k], target) : null;
-          if (path) {
-            anyOk = true;
-            ctx.strokeStyle = col; ctx.fillStyle = col;
-            strokePath(path, b.r + 4, target.r + 6, true);
-          } else {
-            ctx.strokeStyle = target ? 'rgba(248,113,113,.8)' : col;
-            ctx.setLineDash(target ? [8, 8] : []);
-            straightArrow(b, target || pointer, b.r + 4, target ? target.r + 6 : 0);
-            ctx.setLineDash([]);
-          }
-        });
-        if (target) {
+        if (ok) {
+          ctx.strokeStyle = ctx.fillStyle = 'rgba(255,255,255,.85)';
+          sel.forEach((b, i) => {
+            if (b === target) return;
+            const path = pathTo(selP[i], target.id);
+            if (path) drawPathArrow(path);
+          });
           ctx.beginPath();
           ctx.arc(target.x, target.y, target.r + 9, 0, TAU);
-          ctx.strokeStyle = anyOk ? (autoMode ? '#93c5fd' : '#fff') : '#f87171';
+          ctx.strokeStyle = target.owner === PLAYER ? '#93c5fd' : '#fff';
           ctx.lineWidth = 3;
           ctx.stroke();
+        } else {
+          const bad = !!target;
+          ctx.strokeStyle = ctx.fillStyle = bad ? 'rgba(248,113,113,.8)' : 'rgba(255,255,255,.6)';
+          if (bad) ctx.setLineDash([8, 8]);
+          const tp = target || pointer;
+          for (const b of sel) if (b !== target) drawArrow(b, tp, b.r + 4, target ? target.r + 6 : 0);
+          ctx.setLineDash([]);
+          if (bad) {
+            ctx.beginPath();
+            ctx.arc(target.x, target.y, target.r + 9, 0, TAU);
+            ctx.lineWidth = 3;
+            ctx.stroke();
+          }
         }
       }
       ctx.setLineDash([7, 6]);
-      ctx.lineDashOffset = -elapsed * 30;
+      ctx.lineDashOffset = -realTime * 30;
       ctx.strokeStyle = '#fff';
       ctx.lineWidth = 2.5;
       for (const b of sel) {
@@ -921,7 +926,6 @@
       const c = OWNERS[b.owner];
       let x = b.x, y = b.y;
       if (b.hit > 0) { x += (Math.random() - 0.5) * 3; y += (Math.random() - 0.5) * 3; }
-      const full = b.troops >= CAP;
       ctx.beginPath();
       ctx.arc(x, y + 3, b.r, 0, TAU);
       ctx.fillStyle = 'rgba(0,0,0,.35)';
@@ -931,10 +935,9 @@
       ctx.fillStyle = c.base;
       ctx.fill();
       ctx.lineWidth = 3;
-      ctx.strokeStyle = full ? '#fcd34d' : 'rgba(255,255,255,.9)';
+      ctx.strokeStyle = b.troops >= CAP ? '#fbbf24' : 'rgba(255,255,255,.9)'; // gold rim = full
       ctx.stroke();
-      // growth progress arc
-      if (b.owner !== NEUTRAL && !full && b.grow > 0) {
+      if (b.owner !== NEUTRAL && b.troops < CAP && b.grow > 0) {
         ctx.beginPath();
         ctx.arc(x, y, b.r - 4, -Math.PI / 2, -Math.PI / 2 + b.grow * TAU);
         ctx.strokeStyle = 'rgba(255,255,255,.35)';
@@ -948,25 +951,44 @@
         ctx.lineWidth = 1.5;
         ctx.stroke();
       }
-      ctx.fillStyle = full ? '#fef3c7' : '#fff';
+      ctx.fillStyle = '#fff';
       ctx.font = `800 ${Math.round(b.r * 0.85)}px system-ui,-apple-system,sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(b.troops), x, y + 1);
     }
-    // auto-route badge on source bases
+    // auto-route badge on the sending base
     for (const r of routes) {
       const b = bases[r.from];
+      const bx = b.x + b.r * 0.78, by = b.y - b.r * 0.78;
       ctx.beginPath();
-      ctx.arc(b.x + b.r * 0.78, b.y - b.r * 0.78, 7.5, 0, TAU);
+      ctx.arc(bx, by, 8, 0, TAU);
       ctx.fillStyle = '#1d4ed8';
       ctx.fill();
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1.5;
       ctx.strokeStyle = '#fff';
       ctx.stroke();
       ctx.fillStyle = '#fff';
-      ctx.font = '800 10px system-ui,sans-serif';
-      ctx.fillText('↻', b.x + b.r * 0.78, b.y - b.r * 0.78 + 1);
+      ctx.font = '800 11px system-ui,-apple-system,sans-serif';
+      ctx.fillText('⟳', bx, by + 1);
+    }
+
+    // hold-to-auto progress ring
+    if (hold.t && hold.time > 0.2) {
+      const t = hold.t, k = Math.min(1, hold.time / HOLD_TIME);
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, t.r + 15, 0, TAU);
+      ctx.strokeStyle = 'rgba(0,0,0,.35)';
+      ctx.lineWidth = 6;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, t.r + 15, -Math.PI / 2, -Math.PI / 2 + k * TAU);
+      ctx.strokeStyle = '#60a5fa';
+      ctx.lineWidth = 6;
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = '800 13px system-ui,-apple-system,sans-serif';
+      ctx.fillText('自動 ' + Math.ceil(HOLD_TIME - hold.time) + '', t.x, t.y - t.r - 28);
     }
 
     // fx
@@ -980,19 +1002,6 @@
         ctx.lineWidth = 4;
         ctx.stroke();
         ctx.globalAlpha = 1;
-      } else if (f.kind === 'deny') {
-        ctx.globalAlpha = 1 - k;
-        ctx.strokeStyle = '#f87171';
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r + 8, 0, TAU);
-        ctx.stroke();
-        const d = f.r * 0.55;
-        ctx.beginPath();
-        ctx.moveTo(f.x - d, f.y - d); ctx.lineTo(f.x + d, f.y + d);
-        ctx.moveTo(f.x + d, f.y - d); ctx.lineTo(f.x - d, f.y + d);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
       } else {
         ctx.beginPath();
         ctx.arc(f.x, f.y, 2 + k * 6, 0, TAU);
@@ -1002,20 +1011,59 @@
     }
   }
 
-  function drawPeak(x, y, s) {
+  function drawMountain(m) {
+    const h = m.s * 0.2;
+    peak(m.x - h * 0.45, m.y + h * 0.55, h * 1.1);
+    peak(m.x + h * 0.6, m.y + h * 0.6, h * 0.8);
+  }
+  function peak(x, baseY, h) {
     ctx.beginPath();
-    ctx.moveTo(x - s, y);
-    ctx.lineTo(x, y - s * 1.25);
-    ctx.lineTo(x + s, y);
+    ctx.moveTo(x - h * 0.8, baseY);
+    ctx.lineTo(x, baseY - h * 1.25);
+    ctx.lineTo(x + h * 0.8, baseY);
     ctx.closePath();
-    ctx.fillStyle = '#6b625a';
+    ctx.fillStyle = '#6b6158';
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(x - s * 0.36, y - s * 0.8);
-    ctx.lineTo(x, y - s * 1.25);
-    ctx.lineTo(x + s * 0.36, y - s * 0.8);
+    ctx.moveTo(x - h * 0.27, baseY - h * 0.83);
+    ctx.lineTo(x, baseY - h * 1.25);
+    ctx.lineTo(x + h * 0.27, baseY - h * 0.83);
     ctx.closePath();
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#e7e5e4';
+    ctx.fill();
+  }
+
+  function drawPathArrow(path) {
+    const pts = path.map((id) => bases[id]);
+    const a = pts[0], b = pts[1], last = pts[pts.length - 1], pen = pts[pts.length - 2];
+    const L0 = dist(a, b), L1 = dist(pen, last);
+    if (L1 < last.r + 20) return;
+    const ex = last.x - ((last.x - pen.x) / L1) * (last.r + 6), ey = last.y - ((last.y - pen.y) / L1) * (last.r + 6);
+    const ux = (ex - pen.x) / Math.hypot(ex - pen.x, ey - pen.y), uy = (ey - pen.y) / Math.hypot(ex - pen.x, ey - pen.y);
+    ctx.beginPath();
+    ctx.moveTo(a.x + ((b.x - a.x) / L0) * (a.r + 4), a.y + ((b.y - a.y) / L0) * (a.r + 4));
+    for (let i = 1; i < pts.length - 1; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.lineTo(ex - ux * 10, ey - uy * 10);
+    ctx.stroke();
+    arrowHead(ex, ey, ux, uy);
+  }
+  function drawArrow(a, b, startOff, endOff) {
+    const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy);
+    if (L < startOff + endOff + 8) return;
+    const ux = dx / L, uy = dy / L;
+    const ex = b.x - ux * endOff, ey = b.y - uy * endOff;
+    ctx.beginPath();
+    ctx.moveTo(a.x + ux * startOff, a.y + uy * startOff);
+    ctx.lineTo(ex - ux * 10, ey - uy * 10);
+    ctx.stroke();
+    arrowHead(ex, ey, ux, uy);
+  }
+  function arrowHead(ex, ey, ux, uy) {
+    ctx.beginPath();
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(ex - ux * 16 - uy * 10, ey - uy * 16 + ux * 10);
+    ctx.lineTo(ex - ux * 16 + uy * 10, ey - uy * 16 - ux * 10);
+    ctx.closePath();
     ctx.fill();
   }
 
@@ -1071,7 +1119,8 @@
     if (demo) return;
     if (name === 'send') tone(420, 0.12, 'triangle', 0.08, 720);
     else if (name === 'tick') tone(900, 0.05, 'sine', 0.05);
-    else if (name === 'deny') tone(180, 0.15, 'square', 0.05, 120);
+    else if (name === 'deny') tone(220, 0.15, 'square', 0.04, 160);
+    else if (name === 'route') [440, 660, 880].forEach((f, i) => setTimeout(() => tone(f, 0.12, 'triangle', 0.07), i * 70));
     else if (name === 'capture') { tone(520, 0.1, 'square', 0.04, 780); setTimeout(() => tone(780, 0.14, 'square', 0.04, 1040), 80); }
     else if (name === 'lost') tone(300, 0.25, 'sawtooth', 0.05, 140);
     else if (name === 'win') [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'triangle', 0.08), i * 120));
@@ -1079,7 +1128,10 @@
   }
   function buzz(p) {
     if (muted) return;
-    try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) { /* ignore */ }
+    try {
+      const ua = navigator.userActivation;
+      if (navigator.vibrate && (!ua || ua.hasBeenActive)) navigator.vibrate(p);
+    } catch (e) { /* ignore */ }
   }
 
   // ---------------------------------------------------------------- screens
@@ -1091,12 +1143,7 @@
     el.textContent = msg;
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 1800);
-  }
-  function refreshMode() {
-    const b = $('btnMode');
-    b.textContent = autoMode ? '↻ 自動' : '➜ 單次';
-    b.classList.toggle('on', autoMode);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 2200);
   }
 
   function refreshMenu() {
@@ -1129,7 +1176,7 @@
 
   function endGame(won) {
     state = 'over';
-    sel = []; dragging = false; tapSel = false;
+    clearInput();
     showHint(false);
     const secs = Math.round(elapsed);
     const time = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
@@ -1154,7 +1201,7 @@
   function pauseGame() {
     if (state !== 'play') return;
     state = 'pause';
-    sel = []; dragging = false; tapSel = false; activePointer = null;
+    clearInput();
     show('pauseScr', true);
   }
 
@@ -1170,11 +1217,6 @@
   };
   $('btnPause').onclick = pauseGame;
   $('btnSpeed').onclick = () => { speed = speed === 1 ? 2 : 1; $('btnSpeed').textContent = speed + '×'; };
-  $('btnMode').onclick = () => {
-    autoMode = !autoMode;
-    refreshMode();
-    toast(autoMode ? '自動模式：拖去目標會不停送兵，撳基地取消' : '單次模式：拖一次送一次');
-  };
   $('btnResume').onclick = () => { show('pauseScr', false); state = 'play'; };
   $('btnRestart').onclick = () => play(level);
   $('btnQuit').onclick = goMenu;
@@ -1188,20 +1230,21 @@
   // ---------------------------------------------------------------- main loop
   let last = performance.now();
   function frame(now) {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const realDt = Math.min(0.05, (now - last) / 1000);
     last = now;
+    realTime += realDt;
     if (state === 'play' || state === 'menu' || state === 'over') {
-      const step = dt * (state === 'play' ? speed : 1);
+      const step = realDt * (state === 'play' ? speed : 1);
       // sub-step at 2x so units don't tunnel through each other
       if (step > 0.034) { update(step / 2); update(step / 2); } else update(step);
     }
-    updatePowerBar(dt);
+    updateHold(realDt);
+    updatePowerBar(realDt);
     render();
     requestAnimationFrame(frame);
   }
 
   resize();
-  refreshMode();
   goMenu();
   requestAnimationFrame(frame);
 
@@ -1211,8 +1254,8 @@
 
   // tiny debug handle for testing in the console
   window.__turf = {
-    get state() { return state; }, get bases() { return bases; }, get units() { return units; },
-    get routes() { return routes; }, get mountains() { return mountains; },
+    get state() { return state; }, get bases() { return bases; }, get units() { return units; }, get routes() { return routes; },
+    get mountains() { return mountains; }, CAP,
     view, toScreen: (b) => ({ x: view.ox + b.x * view.scale, y: view.oy + b.y * view.scale }),
   };
 })();
