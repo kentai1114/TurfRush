@@ -25,10 +25,35 @@
   const EMIT_INTERVAL = 0.075;
   const EMIT_WAVE = 3;
   const LANE = 6;
-  const GROWTH = 0.95;        // troops / second for a size-1 base
-  const CAP = 40;             // max troops in any base
+  const GROWTH = 0.95;        // troops / second for a size-1, level-1 base
   const HOLD_TIME = 1;        // seconds holding on a target to turn a send into an auto route
   const MIN_EDGE = 10;        // shared border length for two territories to count as neighbours
+  const DOUBLE_TAP = 350;     // ms
+
+  const LVL_CAP = [40, 60, 80];      // troop cap per base level
+  const LVL_GROW = [1, 1.35, 1.7];   // growth multiplier per base level
+  const UPGRADE_COST = [20, 30];     // Lv1→2, Lv2→3
+  const TOWER_RANGE = 72;
+  const TOWER_RATE = 0.5;            // seconds between arrows
+  const KINDS = {
+    barracks: { icon: '⚒️', name: '兵營', tip: '⚒️ 兵營：加兵快一倍' },
+    castle: { icon: '🛡️', name: '城堡', tip: '🛡️ 城堡：敵兵要兩個先扣到一兵' },
+    tower: { icon: '🏹', name: '箭塔', tip: '🏹 箭塔：會射走附近經過嘅敵兵' },
+  };
+  const MAP_TYPES = [
+    { id: 'continent', name: '大陸' },
+    { id: 'islands', name: '群島' },
+    { id: 'ring', name: '環湖' },
+    { id: 'river', name: '大河' },
+    { id: 'twin', name: '雙城' },
+    { id: 'range', name: '山脈' },
+  ];
+  const DIFFS = [
+    { name: '簡單', think: 1.5, margin: 0.25, aiStart: -4, defend: 0.6, attacks: 0, upgrade: 0.3, bias: 0.5 },
+    { name: '普通', think: 1, margin: 0, aiStart: 0, defend: 1, attacks: 0, upgrade: 1, bias: 1 },
+    { name: '困難', think: 0.7, margin: -0.12, aiStart: 5, defend: 1.3, attacks: 1, upgrade: 1.6, bias: 1.4 },
+  ];
+  const capOf = (b) => LVL_CAP[b.lvl - 1];
 
   // ---------------------------------------------------------------- storage
   const store = {
@@ -36,8 +61,10 @@
     set(k, v) { try { localStorage.setItem('turf.' + k, JSON.stringify(v)); } catch (e) { /* ignore */ } },
   };
   let unlocked = Math.max(1, store.get('unlocked', 1) | 0);
-  let menuLevel = Math.min(Math.max(1, store.get('level', unlocked) | 0), unlocked);
+  let diff = clampInt(store.get('diff', 1), 0, 2);
+  let stars = store.get('stars', {}) || {};
   let muted = !!store.get('muted', false);
+  function clampInt(v, a, b) { v = v | 0; return v < a ? a : v > b ? b : v; }
 
   // ---------------------------------------------------------------- helpers
   function mulberry32(a) {
@@ -50,6 +77,10 @@
   }
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  function shuffle(arr, R) {
+    for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; }
+    return arr;
+  }
 
   function clipPoly(poly, a, b, c) { // keep half-plane a*x + b*y <= c
     const out = [];
@@ -117,34 +148,45 @@
   }
 
   // ---------------------------------------------------------------- level config
-  function levelConfig(lv) {
+  const isFogLevel = (lv) => lv % 5 === 0;
+  const mapTypeOf = (lv) => MAP_TYPES[(lv - 1) % MAP_TYPES.length];
+  function levelConfig(lv, d) {
+    const D = DIFFS[d];
     const ais = lv <= 2 ? 1 : lv <= 5 ? 2 : lv <= 9 ? 3 : 4;
+    const kinds = lv >= 4 ? ['barracks', 'castle', 'tower'] : lv >= 3 ? ['barracks', 'castle'] : ['barracks'];
     return {
       ais,
       bases: Math.min(8 + Math.round(lv * 1.25) + ais, 32),
+      mapType: mapTypeOf(lv),
+      fog: isFogLevel(lv),
+      specials: lv < 2 ? 0 : Math.min(1 + Math.floor(lv / 3), 6),
+      kinds,
       playerStart: 15,
-      aiStart: Math.round(14 + Math.min(lv, 25) * 0.5),
+      aiStart: Math.max(8, Math.round(14 + Math.min(lv, 25) * 0.5 + D.aiStart)),
       neutralMin: 3 + Math.min(lv, 20) * 0.25,
       neutralMax: 9 + Math.min(lv, 30) * 0.6,
-      think: Math.max(0.8, 3.1 - lv * 0.13),
-      margin: Math.max(1.05, 1.5 - lv * 0.03),
+      think: Math.max(0.6, 3.1 - lv * 0.13) * D.think,
+      margin: Math.max(1.0, Math.max(1.05, 1.5 - lv * 0.03) + D.margin),
       keep: lv < 4 ? 4 : lv < 10 ? 2 : 1,
-      playerBias: 1 + Math.min(lv, 25) * 0.035,
-      defend: Math.min(0.95, 0.3 + lv * 0.06),
-      attacks: lv >= 7 ? 2 : 1,
-      consolidate: lv >= 3,
+      playerBias: 1 + Math.min(lv, 25) * 0.035 * D.bias,
+      defend: Math.min(0.97, (0.3 + lv * 0.06) * D.defend),
+      attacks: (lv >= 7 ? 2 : 1) + D.attacks,
+      consolidate: lv >= 3 || d === 2,
+      upgrade: Math.min(0.9, (lv >= 4 ? 0.25 : 0.08) * D.upgrade),
     };
   }
+  const parTime = (nBases) => 25 + nBases * 5; // game seconds for 3 stars
 
   // ---------------------------------------------------------------- state
   let W = SHORT, H = SHORT * 1.6;
-  let sites = [], bases = [], mountains = [], roads = [];
+  let sites = [], bases = [], mountains = [], roads = [], water = [];
   let units = [], orders = [], routes = [], fx = [], ais = [];
   let ownInc = new Int32Array(0); // units heading to a base that already belongs to their owner
-  let cfg = levelConfig(1);
+  let vis = new Uint8Array(0);    // fog of war: visible bases
+  let cfg = levelConfig(1, 1);
   let state = 'menu';            // menu | play | pause | over
   let demo = true;
-  let level = 1, speed = 1, elapsed = 0, realTime = 0;
+  let level = 1, speed = 1, sendPct = 1, elapsed = 0, realTime = 0;
   let DPR = 1;
   const view = { scale: 1, ox: 0, oy: 0 };
 
@@ -152,13 +194,16 @@
   let sel = [], selP = null, dragging = false, tapSel = false, moved = false, activePointer = null;
   let pointer = null, hover = null, downPos = null, holdDone = false;
   const hold = { t: null, time: 0 };
+  const lastTap = { b: null, time: 0, route: null };
   let hintVisible = false, routeTipShown = false;
 
   // ---------------------------------------------------------------- map generation
   function availArea() {
     const cw = window.innerWidth, ch = window.innerHeight;
     const top = hudEl.getBoundingClientRect().bottom + 6;
-    return { x: 10, y: top, w: cw - 20, h: Math.max(120, ch - top - 14) };
+    const hint = $('hint'); // keep the tutorial hint from covering the bottom bases
+    const bottom = hint.classList.contains('hidden') ? 14 : ch - hint.getBoundingClientRect().top + 8;
+    return { x: 10, y: top, w: cw - 20, h: Math.max(120, ch - top - bottom) };
   }
 
   function landConnected(land, mount, adj) {
@@ -176,14 +221,46 @@
     return c === total;
   }
 
-  function genMap(seed, nLand, aspect) {
+  // shape of the land for each map type; u = long axis, v = short axis, both -1..1
+  function shapeScorer(type, R) {
+    const ph = [R() * TAU, R() * TAU, R() * TAU];
+    const wobble = (ang) => 0.18 * Math.sin(ang * 2 + ph[0]) + 0.12 * Math.sin(ang * 3 + ph[1]) + 0.08 * Math.sin(ang * 5 + ph[2]);
+    if (type === 'islands') {
+      const isl = [-0.58, 0, 0.58].map((u) => ({ u: u + (R() - 0.5) * 0.15, v: (R() - 0.5) * 0.7 }));
+      return (u, v) => Math.max(...isl.map((c) => 0.6 - Math.hypot(u - c.u, (v - c.v) * 0.9) * 1.25)) + R() * 0.14;
+    }
+    if (type === 'ring') {
+      const f = (u, v) => { const r = Math.hypot(u, v); return 0.5 - Math.abs(r - 0.62) * 1.6 + wobble(Math.atan2(v, u)) * 0.4 + R() * 0.14; };
+      f.water = { kind: 'lake', r: 0.34 };
+      return f;
+    }
+    if (type === 'river') {
+      const bridges = [-0.55 + R() * 0.3, 0.25 + R() * 0.3];
+      const ru = (v) => 0.12 * Math.sin(v * 2.6 + ph[0]);
+      const f = (u, v) => {
+        let s = 1 - Math.hypot(u, v) + wobble(Math.atan2(v, u)) + R() * 0.22;
+        if (Math.abs(u - ru(v)) < 0.17 && !bridges.some((bv) => Math.abs(v - bv) < 0.13)) s -= 3;
+        return s;
+      };
+      f.water = { kind: 'river', ru, half: 0.17 };
+      return f;
+    }
+    if (type === 'twin') {
+      return (u, v) => Math.max(0.55 - Math.hypot(u - 0.5, v * 0.9), 0.55 - Math.hypot(u + 0.5, v * 0.9))
+        + (Math.abs(v) < 0.15 && Math.abs(u) < 0.5 ? 0.35 : 0) + R() * 0.14;
+    }
+    return (u, v) => 1 - Math.hypot(u, v) + wobble(Math.atan2(v, u)) + R() * 0.22; // continent / range
+  }
+
+  function genMap(seed, nLand, aspect, type) {
     const R = mulberry32(seed);
     if (aspect >= 1) { W = SHORT; H = Math.round(SHORT * clamp(aspect, 1, 2)); }
     else { H = SHORT; W = Math.round(SHORT * clamp(1 / aspect, 1, 2)); }
+    const portrait = H >= W;
 
-    const nMount = Math.max(1, Math.round(nLand * 0.15));
+    const nMount = type === 'range' ? Math.max(3, Math.round(nLand * 0.3)) : Math.max(1, Math.round(nLand * 0.15));
     const want = nLand + nMount;
-    const nTotal = Math.round(want * 1.7) + 6;
+    const nTotal = Math.round(want * (type === 'continent' || type === 'range' ? 1.7 : 2.1)) + 6;
     const pts = [];
     // best-candidate sampling: evenly spread points
     for (let i = 0; i < nTotal; i++) {
@@ -202,13 +279,12 @@
         if (c.length >= 3) { const ce = polyCentroid(c); if (ce) { pts[i].x = ce.x; pts[i].y = ce.y; } }
       });
     }
-    // blobby continent shape score
-    const ph = [R() * TAU, R() * TAU, R() * TAU];
+    const score = shapeScorer(type, R);
     for (const p of pts) {
-      const dx = (p.x - W / 2) / (W / 2), dy = (p.y - H / 2) / (H / 2);
-      const ang = Math.atan2(dy, dx);
-      const wob = 0.18 * Math.sin(ang * 2 + ph[0]) + 0.12 * Math.sin(ang * 3 + ph[1]) + 0.08 * Math.sin(ang * 5 + ph[2]);
-      p.score = 1 - Math.hypot(dx, dy) + wob + R() * 0.22;
+      const nx = (p.x - W / 2) / (W / 2), ny = (p.y - H / 2) / (H / 2);
+      p.u = portrait ? ny : nx;
+      p.v = portrait ? nx : ny;
+      p.score = score(p.u, p.v);
     }
     const cells = voronoi(pts, W, H);
     const adj = siteAdjacency(pts, cells);
@@ -230,15 +306,34 @@
       land[best] = 1; count++;
     }
 
+    // visible water (drawn under the land) so rivers and lakes read as water, not gaps
+    water = [];
+    const wv = score.water;
+    if (wv && wv.kind === 'lake') water.push({ kind: 'lake', x: W / 2, y: H / 2, rx: wv.r * W / 2, ry: wv.r * H / 2 });
+    if (wv && wv.kind === 'river') {
+      const vs = pts.filter((p, i) => land[i] && Math.abs(p.u - wv.ru(p.v)) < 0.4).map((p) => p.v);
+      const L = portrait ? H : W, pts2 = [];
+      for (let v = Math.min(...vs) - 0.08; v <= Math.max(...vs) + 0.08; v += 0.04) {
+        const u = wv.ru(v);
+        pts2.push(portrait ? { x: W / 2 + v * W / 2, y: H / 2 + u * H / 2 } : { x: W / 2 + u * W / 2, y: H / 2 + v * H / 2 });
+      }
+      if (pts2.length > 1) water.push({ kind: 'river', pts: pts2, width: wv.half * L * 0.9 });
+    }
+
     // mountains: impassable cells that never split the map in two
     const mount = new Uint8Array(n);
-    const cand = [];
-    for (let i = 0; i < n; i++) if (land[i] && adj[i].filter((j) => land[j]).length >= 3) cand.push(i);
-    for (let i = cand.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [cand[i], cand[j]] = [cand[j], cand[i]]; }
+    let cand = [];
+    for (let i = 0; i < n; i++) if (land[i] && adj[i].filter((j) => land[j]).length >= (type === 'range' ? 2 : 3)) cand.push(i);
+    shuffle(cand, R);
+    if (type === 'range') { // a ridge across the middle with a few passes
+      const ph = R() * TAU;
+      const ridge = (v) => 0.15 * Math.sin(v * 2.2 + ph);
+      cand.sort((a, b) => Math.abs(pts[a].u - ridge(pts[a].v)) - Math.abs(pts[b].u - ridge(pts[b].v)));
+    }
     let mc = 0;
     for (const i of cand) {
       if (mc >= nMount) break;
-      if (adj[i].some((j) => mount[j])) continue;
+      if (type !== 'range' && adj[i].some((j) => mount[j])) continue;
       mount[i] = 1;
       if (landConnected(land, mount, adj)) mc++; else mount[i] = 0;
     }
@@ -248,6 +343,7 @@
     let areaSum = 0;
     pts.forEach((p, i) => {
       p.base = -1;
+      p.mount = !!mount[i];
       if (!land[i]) return;
       const poly = cells[i];
       const area = polyArea(poly);
@@ -259,7 +355,7 @@
       areaSum += area;
       p.base = bases.length;
       bases.push({ id: bases.length, site: i, x: p.x, y: p.y, area, path: polyPath(poly), adj: [],
-        owner: NEUTRAL, troops: 0, grow: 0, flash: 0, hit: 0 });
+        owner: NEUTRAL, troops: 0, grow: 0, flash: 0, hit: 0, lvl: 1, kind: 'normal', fire: 0, absorb: false });
     });
     const avg = areaSum / bases.length;
     for (const b of bases) {
@@ -273,6 +369,7 @@
       }
     }
     ownInc = new Int32Array(bases.length);
+    vis = new Uint8Array(bases.length).fill(1);
     return R;
   }
 
@@ -295,23 +392,33 @@
     }
     for (const b of bases) {
       b.owner = NEUTRAL;
-      b.troops = Math.min(CAP, Math.round((cfg.neutralMin + R() * (cfg.neutralMax - cfg.neutralMin)) * (0.7 + b.size * 0.3)));
+      b.troops = Math.round((cfg.neutralMin + R() * (cfg.neutralMax - cfg.neutralMin)) * (0.7 + b.size * 0.3));
     }
     chosen.forEach((b, i) => {
       b.owner = i + 1;
       b.troops = i === 0 ? cfg.playerStart : cfg.aiStart;
     });
+    // special buildings on neutral bases that don't touch a starting base
+    const pool = shuffle(bases.filter((b) => b.owner === NEUTRAL && !b.adj.some((v) => bases[v].owner !== NEUTRAL)), R);
+    for (let i = 0; i < cfg.specials && i < pool.length; i++) {
+      const b = pool[i];
+      b.kind = cfg.kinds[i % cfg.kinds.length];
+      if (b.kind === 'tower' || b.kind === 'castle') b.troops += 4;
+    }
+    for (const b of bases) b.troops = Math.min(capOf(b), b.troops);
   }
 
   // ---------------------------------------------------------------- game setup
   function startLevel(lv, isDemo) {
     demo = !!isDemo;
     level = lv;
-    cfg = levelConfig(demo ? 6 : lv);
+    cfg = levelConfig(demo ? 6 : lv, demo ? 1 : diff);
+    if (demo) { cfg.mapType = MAP_TYPES[(Math.random() * MAP_TYPES.length) | 0]; cfg.fog = false; }
     const nAI = demo ? 3 : cfg.ais;
+    if (!demo) showHint(lv <= 2); // before measuring, so the map leaves room for it
     const a = availArea();
     const seed = demo ? (Math.random() * 1e9) | 0 : lv * 7919 + 1013;
-    const R = genMap(seed, cfg.bases, a.h / a.w);
+    const R = genMap(seed, cfg.bases, a.h / a.w, cfg.mapType.id);
     assignStarts(R, nAI);
     units = []; orders = []; routes = []; fx = [];
     clearInput();
@@ -321,9 +428,19 @@
     computeView();
     buildPowerBar();
     if (!demo) {
-      $('lvlLabel').textContent = '第 ' + lv + ' 關';
+      $('lvlLabel').textContent = `第 ${lv} 關 · ${cfg.mapType.name}` + (cfg.fog ? ' · 迷霧' : '');
       hudEl.classList.remove('off');
-      showHint(lv <= 2);
+      // tell the player which buildings this map has (and what a brand-new one does)
+      const present = {};
+      for (const b of bases) if (b.kind !== 'normal') present[b.kind] = (present[b.kind] || 0) + 1;
+      const newKind = lv === 2 ? 'barracks' : lv === 3 ? 'castle' : lv === 4 ? 'tower' : null;
+      let intro = null;
+      if (newKind && present[newKind]) intro = '新建築！' + KINDS[newKind].tip;
+      else if (Object.keys(present).length) {
+        intro = '本關建築：' + Object.keys(present).map((k) => `${KINDS[k].icon}${KINDS[k].name}×${present[k]}`).join('　');
+      }
+      if (cfg.fog) intro = (intro ? intro + '\n' : '') + '迷霧關：只睇到同你相連嘅格，遠啲嘅顯示 ?';
+      if (intro) setTimeout(() => toast(intro, 3800), 400);
       state = 'play';
     }
   }
@@ -414,8 +531,17 @@
     return n;
   }
 
+  function doUpgrade(b) {
+    const cost = UPGRADE_COST[b.lvl - 1];
+    b.troops -= cost;
+    b.lvl++;
+    b.flash = 0.35;
+    fx.push({ kind: 'ring', x: b.x, y: b.y, r: b.r, t: 0, life: 0.7, color: '#fbbf24' });
+  }
+
   function arrive(u, b) {
-    if (b.owner === u.owner) { if (b.troops < CAP) b.troops++; return; }
+    if (b.owner === u.owner) { if (b.troops < capOf(b)) b.troops++; return; }
+    if (b.kind === 'castle') { b.absorb = !b.absorb; if (b.absorb) { b.hit = 0.08; return; } } // every 2nd hit absorbed
     b.troops--;
     b.hit = 0.12;
     if (b.troops < 0) {
@@ -424,6 +550,7 @@
       b.troops = 1;
       b.grow = 0;
       b.flash = 0.45;
+      b.lvl = Math.max(1, b.lvl - 1);
       fx.push({ kind: 'ring', x: b.x, y: b.y, r: b.r, t: 0, life: 0.6, color: OWNERS[u.owner].base });
       if (prev === PLAYER) sel = sel.filter((s) => s !== b);
       if (state === 'play') {
@@ -467,16 +594,36 @@
     }
   }
 
+  function towers(dt) {
+    const r2 = TOWER_RANGE * TOWER_RANGE;
+    for (const b of bases) {
+      if (b.kind !== 'tower') continue;
+      b.fire -= dt;
+      if (b.fire > 0) continue;
+      let best = null, bd = r2;
+      for (const u of units) {
+        if (u.dead || u.owner === b.owner) continue;
+        const d = (u.x - b.x) ** 2 + (u.y - b.y) ** 2;
+        if (d < bd) { bd = d; best = u; }
+      }
+      if (!best) { b.fire = 0.05; continue; }
+      best.dead = true;
+      b.fire = TOWER_RATE;
+      if (fx.length < 250) fx.push({ kind: 'shot', x: b.x, y: b.y, x2: best.x, y2: best.y, t: 0, life: 0.15 });
+    }
+  }
+
   function update(dt) {
     elapsed += dt;
-    // growth (stops at CAP)
+    // growth (stops at the base's cap)
     for (const b of bases) {
       if (b.flash > 0) b.flash -= dt;
       if (b.hit > 0) b.hit -= dt;
       if (b.owner === NEUTRAL) continue;
-      if (b.troops < CAP) {
-        b.grow += dt * GROWTH * b.size;
-        if (b.grow >= 1) { const n = Math.floor(b.grow); b.troops = Math.min(CAP, b.troops + n); b.grow -= n; }
+      const cap = capOf(b);
+      if (b.troops < cap) {
+        b.grow += dt * GROWTH * b.size * LVL_GROW[b.lvl - 1] * (b.kind === 'barracks' ? 2 : 1);
+        if (b.grow >= 1) { const n = Math.floor(b.grow); b.troops = Math.min(cap, b.troops + n); b.grow -= n; }
       } else b.grow = 0;
     }
     ownInc.fill(0);
@@ -501,12 +648,12 @@
       r.timer -= dt;
       if (r.timer > 0 || b.troops <= 0) continue;
       let room = EMIT_WAVE;
-      if (t.owner === r.owner) room = Math.min(room, CAP - t.troops - ownInc[t.id]);
+      if (t.owner === r.owner) room = Math.min(room, capOf(t) - t.troops - ownInc[t.id]);
       if (room <= 0) { r.timer = 0.2; continue; } // target is full: wait
       const n = emitWave(b, t, r.owner, room);
       r.blocked = n < 0;
       r.timer = n < 0 ? 0.3 : EMIT_INTERVAL;
-      if (n > 0) ownInc[t.id] += t.owner === r.owner ? n : 0;
+      if (n > 0 && t.owner === r.owner) ownInc[t.id] += n;
     }
     // move units along their paths
     for (const u of units) {
@@ -521,6 +668,7 @@
       }
       placeUnit(u);
     }
+    towers(dt);
     collide();
     units = units.filter((u) => !u.dead);
     // fx
@@ -580,9 +728,10 @@
         let enemy = 0;
         for (let k = 1; k < OWNERS.length; k++) if (k !== id) enemy += inc[m.id][k];
         if (!enemy) continue;
+        if (m.kind === 'castle') enemy = Math.ceil(enemy / 2);
         const have = m.troops + inc[m.id][id];
         if (enemy < have) continue;
-        let need = Math.min(enemy - have + 3, CAP - have);
+        let need = Math.min(enemy - have + 3, capOf(m) - have);
         if (need <= 0) continue;
         const helpers = mine
           .filter((h) => h !== m && avail(h) >= 3 && P(h).d[m.id] < Infinity)
@@ -612,10 +761,15 @@
         if (!srcs.length) continue;
         const d0 = P(srcs[0]).d[tid];
         let def = t.troops;
-        if (t.owner !== NEUTRAL) def = Math.min(CAP, def + (d0 / UNIT_SPEED) * t.size * GROWTH) + inc[tid][t.owner];
+        if (t.owner !== NEUTRAL) {
+          const rate = t.size * GROWTH * LVL_GROW[t.lvl - 1] * (t.kind === 'barracks' ? 2 : 1);
+          def = Math.min(capOf(t), def + (d0 / UNIT_SPEED) * rate) + inc[tid][t.owner];
+        }
         let others = 0;
         for (let k = 1; k < OWNERS.length; k++) if (k !== id && k !== t.owner) others += inc[tid][k];
         def -= others * 0.5 + inc[tid][id];
+        if (t.kind === 'castle') def *= 2;
+        if (t.kind === 'tower') def += 5;
         const need = Math.ceil(def * cfg.margin + 2);
         if (need <= 0) continue;
         let sum = 0;
@@ -626,7 +780,8 @@
           if (sum >= need) break;
         }
         if (sum < need) continue;
-        const w = t.owner === NEUTRAL ? 1 : t.owner === PLAYER && !demo ? cfg.playerBias : 0.9;
+        let w = t.owner === NEUTRAL ? 1 : t.owner === PLAYER && !demo ? cfg.playerBias : 0.9;
+        if (t.kind !== 'normal') w *= 1.25;
         const avgD = used.reduce((acc, [s]) => acc + P(s).d[tid], 0) / used.length;
         const score = (w * (0.6 + t.size * 0.4)) / (need + avgD * 0.06);
         if (!best || score > best.score) best = { score, t, used };
@@ -636,17 +791,23 @@
       frontier.delete(best.t.id);
     }
 
-    // 3. move surplus from safe back-line bases to the front
+    // 3. upgrade full bases
+    for (const m of mine) {
+      if (m.lvl >= 3 || busy.has(m.id)) continue;
+      if (m.troops >= capOf(m) - 2 && m.troops >= UPGRADE_COST[m.lvl - 1] + 5 && Math.random() < cfg.upgrade) doUpgrade(m);
+    }
+
+    // 4. move surplus from safe back-line bases to the front
     if (!cfg.consolidate) return;
     for (const m of mine) {
-      if (busy.has(m.id) || m.troops < CAP * 0.7 || isFront(m)) continue;
+      if (busy.has(m.id) || m.troops < capOf(m) * 0.7 || isFront(m)) continue;
       let best = null, bd = Infinity;
       for (const f of mine) {
-        if (f === m || !isFront(f) || CAP - f.troops - inc[f.id][id] < 5) continue;
+        if (f === m || !isFront(f) || capOf(f) - f.troops - inc[f.id][id] < 5) continue;
         const d = P(m).d[f.id];
         if (d < bd) { bd = d; best = f; }
       }
-      if (best) send(m, best, Math.min(avail(m), CAP - best.troops - inc[best.id][id]));
+      if (best) send(m, best, Math.min(avail(m), capOf(best) - best.troops - inc[best.id][id]));
     }
   }
 
@@ -663,8 +824,8 @@
         any = true;
         continue;
       }
-      let n = s.troops;
-      if (target.owner === PLAYER) n = Math.min(n, Math.max(0, CAP - target.troops - ownInc[target.id]));
+      let n = Math.ceil(s.troops * sendPct);
+      if (target.owner === PLAYER) n = Math.min(n, Math.max(0, capOf(target) - target.troops - ownInc[target.id]));
       if (n <= 0) { full = full || s.troops > 0; continue; }
       orders = orders.filter((o) => !(o.from === s.id && o.owner === PLAYER));
       routes = routes.filter((r) => r.from !== s.id);
@@ -680,11 +841,25 @@
         if (!routeTipShown) { toast('⟳ 自動送兵已開啟　撳一下出發基地可以取消'); routeTipShown = true; }
       }
     } else {
-      fx.push({ kind: 'ring', x: target.x, y: target.y, r: target.r, t: 0, life: 0.5, color: '#f87171' });
-      sfx('deny');
-      toast(full ? `目標已滿 ${CAP}` : '只可以攻打同你地盤相連嘅格');
+      denyAt(target, full ? `目標已滿 ${capOf(target)}` : '只可以攻打同你地盤相連嘅格');
     }
     return any;
+  }
+
+  function denyAt(b, msg) {
+    fx.push({ kind: 'ring', x: b.x, y: b.y, r: b.r, t: 0, life: 0.5, color: '#f87171' });
+    sfx('deny');
+    toast(msg);
+  }
+
+  function tryUpgrade(b) {
+    if (b.lvl >= 3) { denyAt(b, '已經係最高級 Lv3'); return; }
+    const cost = UPGRADE_COST[b.lvl - 1];
+    if (b.troops < cost) { denyAt(b, `升級要 ${cost} 兵（而家 ${b.troops}）`); return; }
+    doUpgrade(b);
+    sfx('upgrade');
+    buzz(20);
+    toast(`⬆ 升到 Lv${b.lvl}！上限 ${capOf(b)}，加兵更快`);
   }
 
   // ---------------------------------------------------------------- input
@@ -727,17 +902,35 @@
     const p = toWorld(e);
     pointer = p; moved = false; holdDone = false; downPos = { x: e.clientX, y: e.clientY };
     const b = baseAtRegion(p);
+    const now = performance.now();
 
+    // double-tap own base = upgrade
+    if (b && b.owner === PLAYER && lastTap.b === b && now - lastTap.time < DOUBLE_TAP) {
+      if (lastTap.route && !routes.some((r) => r.from === b.id)) routes.push(lastTap.route); // undo the 1st tap's cancel
+      lastTap.b = null; lastTap.route = null;
+      tapSel = false; sel = [];
+      tryUpgrade(b);
+      return;
+    }
     if (tapSel && sel.length) {
-      // second tap: aim at b (release = send once, hold 3s = auto)
+      // second tap: aim at b (release = send once, hold = auto)
       tapSel = false;
       if (!b || (sel.length === 1 && sel[0] === b)) { sel = []; return; }
       dragging = true; moved = true; hover = b;
       return;
     }
     sel = [];
-    if (b && b.owner === PLAYER) { sel = [b]; dragging = true; }
+    if (b && b.owner === PLAYER) { sel = [b]; dragging = true; return; }
+    explainAt(p, b); // tapping someone else's building or a mountain says what it is
   });
+
+  function explainAt(p, b) {
+    if (b) { if (b.kind !== 'normal' && vis[b.id]) toast(KINDS[b.kind].tip, 2600); return; }
+    if (p.x < 0 || p.y < 0 || p.x > W || p.y > H) return;
+    let best = null, bd = Infinity;
+    for (const s of sites) { const d = (s.x - p.x) ** 2 + (s.y - p.y) ** 2; if (d < bd) { bd = d; best = s; } }
+    if (best && best.mount) toast('⛰️ 山：過唔到，兵要行其他路', 2000);
+  }
 
   canvas.addEventListener('pointermove', (e) => {
     if (e.pointerId !== activePointer || !dragging) return;
@@ -759,9 +952,11 @@
       // tap on own base: cancel its auto route, or select it for tap-to-send
       const b = sel[0];
       if (!b) return;
+      lastTap.b = b; lastTap.time = performance.now(); lastTap.route = null;
       const ri = routes.findIndex((r) => r.from === b.id);
-      if (ri >= 0) { routes.splice(ri, 1); sel = []; sfx('tick'); toast('已取消自動送兵'); return; }
+      if (ri >= 0) { lastTap.route = routes.splice(ri, 1)[0]; sel = []; sfx('tick'); toast('已取消自動送兵'); return; }
       tapSel = true; hover = null;
+      if (b.kind !== 'normal') toast(KINDS[b.kind].tip, 2600);
       return;
     }
     const t = e.type === 'pointercancel' ? null : baseAtRegion(toWorld(e));
@@ -789,16 +984,39 @@
   }
 
   // ---------------------------------------------------------------- rendering
+  function updateVisibility() {
+    const fog = cfg.fog && !demo && state !== 'over';
+    if (!fog) { vis.fill(1); return false; }
+    vis.fill(0);
+    for (const b of bases) {
+      if (b.owner !== PLAYER) continue;
+      vis[b.id] = 1;
+      for (const v of b.adj) vis[v] = 1;
+    }
+    return true;
+  }
+
   function render() {
     const cw = window.innerWidth, ch = window.innerHeight;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.fillStyle = BG;
     ctx.fillRect(0, 0, cw, ch);
+    const fogOn = updateVisibility();
 
     const s = view.scale;
     ctx.setTransform(DPR * s, 0, 0, DPR * s, DPR * view.ox, DPR * view.oy);
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
+
+    // rivers / lakes
+    ctx.fillStyle = ctx.strokeStyle = '#12304f';
+    for (const w of water) {
+      ctx.beginPath();
+      if (w.kind === 'lake') { ctx.ellipse(w.x, w.y, w.rx, w.ry, 0, 0, TAU); ctx.fill(); continue; }
+      w.pts.forEach((p, k) => (k ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+      ctx.lineWidth = w.width;
+      ctx.stroke();
+    }
 
     // land glow
     ctx.save();
@@ -811,9 +1029,9 @@
 
     // territory cells
     for (const b of bases) {
-      ctx.fillStyle = OWNERS[b.owner].cell;
+      ctx.fillStyle = vis[b.id] ? OWNERS[b.owner].cell : '#161e2e';
       ctx.fill(b.path);
-      if (b.flash > 0) {
+      if (b.flash > 0 && vis[b.id]) {
         ctx.globalAlpha = clamp(b.flash * 1.6, 0, 0.7);
         ctx.fillStyle = '#fff';
         ctx.fill(b.path);
@@ -834,6 +1052,18 @@
     ctx.beginPath();
     for (const [a, b] of roads) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
     ctx.stroke();
+
+    // tower ranges
+    ctx.setLineDash([4, 7]);
+    ctx.lineWidth = 1.5;
+    for (const b of bases) {
+      if (b.kind !== 'tower' || !vis[b.id]) continue;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, TOWER_RANGE, 0, TAU);
+      ctx.strokeStyle = b.owner === NEUTRAL ? 'rgba(253,230,138,.35)' : OWNERS[b.owner].base + '66';
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
 
     // auto routes
     for (const r of routes) {
@@ -897,18 +1127,19 @@
       ctx.lineWidth = 2.5;
       for (const b of sel) {
         ctx.beginPath();
-        ctx.arc(b.x, b.y, b.r + 7, 0, TAU);
+        ctx.arc(b.x, b.y, b.r + 7 + (b.lvl - 1) * 2, 0, TAU);
         ctx.stroke();
       }
       ctx.setLineDash([]);
     }
 
-    // units
+    // units (hidden inside the fog)
     for (let o = 1; o < OWNERS.length; o++) {
       ctx.beginPath();
       let any = false;
       for (const u of units) {
         if (u.owner !== o) continue;
+        if (fogOn && !vis[u.path[u.i]] && !vis[u.path[u.i + 1]]) continue;
         ctx.moveTo(u.x + UNIT_R, u.y);
         ctx.arc(u.x, u.y, UNIT_R, 0, TAU);
         any = true;
@@ -922,45 +1153,15 @@
     }
 
     // bases
-    for (const b of bases) {
-      const c = OWNERS[b.owner];
-      let x = b.x, y = b.y;
-      if (b.hit > 0) { x += (Math.random() - 0.5) * 3; y += (Math.random() - 0.5) * 3; }
-      ctx.beginPath();
-      ctx.arc(x, y + 3, b.r, 0, TAU);
-      ctx.fillStyle = 'rgba(0,0,0,.35)';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(x, y, b.r, 0, TAU);
-      ctx.fillStyle = c.base;
-      ctx.fill();
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = b.troops >= CAP ? '#fbbf24' : 'rgba(255,255,255,.9)'; // gold rim = full
-      ctx.stroke();
-      if (b.owner !== NEUTRAL && b.troops < CAP && b.grow > 0) {
-        ctx.beginPath();
-        ctx.arc(x, y, b.r - 4, -Math.PI / 2, -Math.PI / 2 + b.grow * TAU);
-        ctx.strokeStyle = 'rgba(255,255,255,.35)';
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-      }
-      if (b.size >= 1.15) { // big base: grows faster
-        ctx.beginPath();
-        ctx.arc(x, y, b.r + 4, 0, TAU);
-        ctx.strokeStyle = 'rgba(255,255,255,.35)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      }
-      ctx.fillStyle = '#fff';
-      ctx.font = `800 ${Math.round(b.r * 0.85)}px system-ui,-apple-system,sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(b.troops), x, y + 1);
-    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const b of bases) drawBase(b);
+
     // auto-route badge on the sending base
     for (const r of routes) {
       const b = bases[r.from];
-      const bx = b.x + b.r * 0.78, by = b.y - b.r * 0.78;
+      const rr = b.r + (b.lvl - 1) * 2;
+      const bx = b.x + rr * 0.78, by = b.y - rr * 0.78;
       ctx.beginPath();
       ctx.arc(bx, by, 8, 0, TAU);
       ctx.fillStyle = '#1d4ed8';
@@ -971,6 +1172,19 @@
       ctx.fillStyle = '#fff';
       ctx.font = '800 11px system-ui,-apple-system,sans-serif';
       ctx.fillText('⟳', bx, by + 1);
+    }
+
+    // upgrade hint above a tap-selected base
+    if (state === 'play' && tapSel && sel.length === 1) {
+      const b = sel[0];
+      const txt = b.lvl >= 3 ? 'Lv3 最高級' : `雙擊升級 ⬆${UPGRADE_COST[b.lvl - 1]}`;
+      ctx.font = '800 12px system-ui,-apple-system,sans-serif';
+      const w = ctx.measureText(txt).width + 14, y = b.y - b.r - 24;
+      ctx.fillStyle = 'rgba(15,23,42,.9)';
+      roundRect(b.x - w / 2, y - 10, w, 20, 10);
+      ctx.fill();
+      ctx.fillStyle = b.lvl < 3 && b.troops >= UPGRADE_COST[b.lvl - 1] ? '#fcd34d' : '#94a3b8';
+      ctx.fillText(txt, b.x, y + 1);
     }
 
     // hold-to-auto progress ring
@@ -1002,6 +1216,13 @@
         ctx.lineWidth = 4;
         ctx.stroke();
         ctx.globalAlpha = 1;
+      } else if (f.kind === 'shot') {
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y);
+        ctx.lineTo(f.x2, f.y2);
+        ctx.strokeStyle = `rgba(253,230,138,${1 - k})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
       } else {
         ctx.beginPath();
         ctx.arc(f.x, f.y, 2 + k * 6, 0, TAU);
@@ -1009,6 +1230,79 @@
         ctx.fill();
       }
     }
+  }
+
+  function drawBase(b) {
+    const seen = vis[b.id];
+    const c = OWNERS[b.owner];
+    const rr = b.r + (b.lvl - 1) * 2;
+    let x = b.x, y = b.y;
+    if (b.hit > 0 && seen) { x += (Math.random() - 0.5) * 3; y += (Math.random() - 0.5) * 3; }
+    ctx.beginPath();
+    ctx.arc(x, y + 3, rr, 0, TAU);
+    ctx.fillStyle = 'rgba(0,0,0,.35)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x, y, rr, 0, TAU);
+    ctx.fillStyle = seen ? c.base : '#334155';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = !seen ? 'rgba(255,255,255,.25)' : b.troops >= capOf(b) ? '#fbbf24' : 'rgba(255,255,255,.9)';
+    ctx.stroke();
+    if (!seen) {
+      ctx.fillStyle = 'rgba(255,255,255,.55)';
+      ctx.font = `800 ${Math.round(b.r * 0.85)}px system-ui,-apple-system,sans-serif`;
+      ctx.fillText('?', x, y + 1);
+      return;
+    }
+    if (b.owner !== NEUTRAL && b.troops < capOf(b) && b.grow > 0) {
+      ctx.beginPath();
+      ctx.arc(x, y, rr - 4, -Math.PI / 2, -Math.PI / 2 + b.grow * TAU);
+      ctx.strokeStyle = 'rgba(255,255,255,.35)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+    if (b.size >= 1.15) { // big base: grows faster
+      ctx.beginPath();
+      ctx.arc(x, y, rr + 4, 0, TAU);
+      ctx.strokeStyle = 'rgba(255,255,255,.35)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    const up = b.lvl > 1 ? 3 : 0;
+    ctx.fillStyle = '#fff';
+    ctx.font = `800 ${Math.round(b.r * 0.85)}px system-ui,-apple-system,sans-serif`;
+    ctx.fillText(String(b.troops), x, y + 1 - up);
+    if (b.lvl > 1) { // level pips
+      ctx.fillStyle = '#fde68a';
+      for (let i = 0; i < b.lvl; i++) {
+        ctx.beginPath();
+        ctx.arc(x + (i - (b.lvl - 1) / 2) * 6, y + rr * 0.58, 2.1, 0, TAU);
+        ctx.fill();
+      }
+    }
+    if (b.kind !== 'normal') { // building badge
+      const bx = x - rr * 0.85, by = y - rr * 0.85;
+      ctx.beginPath();
+      ctx.arc(bx, by, 12, 0, TAU);
+      ctx.fillStyle = '#0f172a';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#fde68a';
+      ctx.stroke();
+      ctx.font = '15px system-ui,-apple-system,"Apple Color Emoji","Segoe UI Emoji",sans-serif';
+      ctx.fillText(KINDS[b.kind].icon, bx, by + 1);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
   }
 
   function drawMountain(m) {
@@ -1039,7 +1333,8 @@
     const L0 = dist(a, b), L1 = dist(pen, last);
     if (L1 < last.r + 20) return;
     const ex = last.x - ((last.x - pen.x) / L1) * (last.r + 6), ey = last.y - ((last.y - pen.y) / L1) * (last.r + 6);
-    const ux = (ex - pen.x) / Math.hypot(ex - pen.x, ey - pen.y), uy = (ey - pen.y) / Math.hypot(ex - pen.x, ey - pen.y);
+    const ll = Math.hypot(ex - pen.x, ey - pen.y) || 1;
+    const ux = (ex - pen.x) / ll, uy = (ey - pen.y) / ll;
     ctx.beginPath();
     ctx.moveTo(a.x + ((b.x - a.x) / L0) * (a.r + 4), a.y + ((b.y - a.y) / L0) * (a.r + 4));
     for (let i = 1; i < pts.length - 1; i++) ctx.lineTo(pts[i].x, pts[i].y);
@@ -1121,6 +1416,7 @@
     else if (name === 'tick') tone(900, 0.05, 'sine', 0.05);
     else if (name === 'deny') tone(220, 0.15, 'square', 0.04, 160);
     else if (name === 'route') [440, 660, 880].forEach((f, i) => setTimeout(() => tone(f, 0.12, 'triangle', 0.07), i * 70));
+    else if (name === 'upgrade') [523, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.14, 'square', 0.04), i * 60));
     else if (name === 'capture') { tone(520, 0.1, 'square', 0.04, 780); setTimeout(() => tone(780, 0.14, 'square', 0.04, 1040), 80); }
     else if (name === 'lost') tone(300, 0.25, 'sawtooth', 0.05, 140);
     else if (name === 'win') [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'triangle', 0.08), i * 120));
@@ -1138,30 +1434,47 @@
   function show(id, on) { $(id).classList.toggle('hidden', !on); }
   function showHint(on) { hintVisible = on; show('hint', on); }
   let toastTimer = 0;
-  function toast(msg) {
+  function toast(msg, ms) {
     const el = $('toast');
     el.textContent = msg;
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2200);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), ms || 2200);
   }
 
+  const starKey = (lv) => diff + ':' + lv;
+  const starsOf = (lv) => stars[starKey(lv)] | 0;
+  const fmtTime = (secs) => Math.floor(secs / 60) + ':' + String(Math.floor(secs % 60)).padStart(2, '0');
+  const starHtml = (n) => [1, 2, 3].map((i) => `<span class="${i <= n ? 'on' : ''}">★</span>`).join('');
+
   function refreshMenu() {
-    $('menuLv').textContent = menuLevel;
-    $('prevLv').disabled = menuLevel <= 1;
-    $('nextLv').disabled = menuLevel >= unlocked;
-    $('btnPlay').textContent = menuLevel === unlocked && unlocked > 1 ? '繼續' : '開始';
+    $('btnPlay').textContent = unlocked > 1 ? `繼續 第 ${unlocked} 關` : '開始';
     $('btnMute').textContent = muted ? '🔇 聲音：關' : '🔊 聲音：開';
+    for (const b of $('diffSeg').children) b.classList.toggle('on', +b.dataset.d === diff);
+    const grid = $('lvlGrid');
+    const total = Math.max(15, Math.ceil((unlocked + 3) / 5) * 5);
+    let html = '';
+    for (let lv = 1; lv <= total; lv++) {
+      const locked = lv > unlocked;
+      html += `<button class="lvl-cell${lv === unlocked ? ' cur' : ''}${locked ? ' locked' : ''}" data-lv="${lv}">`
+        + (isFogLevel(lv) ? '<i class="fog">霧</i>' : '')
+        + `<b>${locked ? '🔒' : lv}</b><span class="st">${starHtml(locked ? 0 : starsOf(lv))}</span>`
+        + `<span class="mt">${mapTypeOf(lv).name}</span></button>`;
+    }
+    grid.innerHTML = html;
+    const cur = grid.querySelector('.cur');
+    if (cur) cur.scrollIntoView({ block: 'nearest' });
   }
 
   function goMenu() {
     show('pauseScr', false);
     show('resultScr', false);
+    show('helpScr', false);
     showHint(false);
     hudEl.classList.add('off');
     state = 'menu';
-    refreshMenu();
     show('menu', true);
+    refreshMenu();
     startLevel(1, true);
   }
 
@@ -1178,19 +1491,24 @@
     state = 'over';
     clearInput();
     showHint(false);
-    const secs = Math.round(elapsed);
-    const time = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+    const secs = elapsed;
+    const par = parTime(bases.length);
+    let got = 0;
     if (won) {
+      got = secs <= par ? 3 : secs <= par * 1.7 ? 2 : 1;
+      if (got > starsOf(level)) { stars[starKey(level)] = got; store.set('stars', stars); }
       unlocked = Math.max(unlocked, level + 1);
-      menuLevel = level + 1;
       store.set('unlocked', unlocked);
-      store.set('level', menuLevel);
       sfx('win');
     } else sfx('lose');
     setTimeout(() => {
       $('resTitle').textContent = won ? '勝利！' : '失敗…';
       $('resTitle').style.color = won ? '#60a5fa' : '#f87171';
-      $('resSub').textContent = won ? `第 ${level} 關完成 · 用時 ${time}` : `第 ${level} 關 · 撐咗 ${time}`;
+      $('resStars').innerHTML = won ? starHtml(got) : '';
+      $('resSub').textContent = won
+        ? `第 ${level} 關完成 · 用時 ${fmtTime(secs)} · ${DIFFS[diff].name}`
+        : `第 ${level} 關 · 撐咗 ${fmtTime(secs)}`;
+      $('resPar').textContent = `★★★ ${fmtTime(par)} 內　★★ ${fmtTime(par * 1.7)} 內`;
       show('btnNext', won);
       $('btnRetry').textContent = won ? '再玩一次' : '再試一次';
       $('btnRetry').className = won ? 'mid' : 'big';
@@ -1205,18 +1523,45 @@
     show('pauseScr', true);
   }
 
-  $('btnPlay').onclick = () => { unlockAudio(); play(menuLevel); };
-  $('prevLv').onclick = () => { menuLevel = Math.max(1, menuLevel - 1); refreshMenu(); };
-  $('nextLv').onclick = () => { menuLevel = Math.min(unlocked, menuLevel + 1); refreshMenu(); };
+  $('btnPlay').onclick = () => { unlockAudio(); play(unlocked); };
+  $('lvlGrid').onclick = (e) => {
+    const cell = e.target.closest('.lvl-cell');
+    if (!cell || cell.classList.contains('locked')) return;
+    unlockAudio();
+    play(+cell.dataset.lv);
+  };
+  $('diffSeg').onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    diff = +b.dataset.d;
+    store.set('diff', diff);
+    refreshMenu();
+  };
+  function openHelp(section) {
+    show('menu', false);
+    show('helpScr', true);
+    const el = section && $(section);
+    const box = document.querySelector('.help');
+    box.scrollTop = el ? el.offsetTop - box.offsetTop - 8 : 0;
+  }
+  $('btnHelp').onclick = () => openHelp();
+  $('legend').onclick = () => openHelp('helpBuildings');
+  $('btnHelpClose').onclick = () => { store.set('seenHelp', true); show('helpScr', false); show('menu', true); };
   $('btnMute').onclick = () => { muted = !muted; store.set('muted', muted); refreshMenu(); unlockAudio(); };
   $('btnReset').onclick = () => {
-    if (!confirm('確定要重設所有關卡進度？')) return;
-    unlocked = 1; menuLevel = 1;
-    store.set('unlocked', 1); store.set('level', 1);
+    if (!confirm('確定要重設所有關卡進度同星星？')) return;
+    unlocked = 1; stars = {};
+    store.set('unlocked', 1); store.set('stars', {});
     refreshMenu();
   };
   $('btnPause').onclick = pauseGame;
   $('btnSpeed').onclick = () => { speed = speed === 1 ? 2 : 1; $('btnSpeed').textContent = speed + '×'; };
+  $('btnHalf').onclick = () => {
+    sendPct = sendPct === 1 ? 0.5 : 1;
+    $('btnHalf').textContent = sendPct === 1 ? '100%' : '50%';
+    $('btnHalf').classList.toggle('on', sendPct !== 1);
+    toast(sendPct === 1 ? '每次出全部兵' : '每次出一半兵', 1200);
+  };
   $('btnResume').onclick = () => { show('pauseScr', false); state = 'play'; };
   $('btnRestart').onclick = () => play(level);
   $('btnQuit').onclick = goMenu;
@@ -1246,6 +1591,7 @@
 
   resize();
   goMenu();
+  if (!store.get('seenHelp', false)) openHelp(); // first launch: show how to play
   requestAnimationFrame(frame);
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
@@ -1255,7 +1601,7 @@
   // tiny debug handle for testing in the console
   window.__turf = {
     get state() { return state; }, get bases() { return bases; }, get units() { return units; }, get routes() { return routes; },
-    get mountains() { return mountains; }, CAP,
+    get mountains() { return mountains; }, get cfg() { return cfg; }, get elapsed() { return elapsed; },
     view, toScreen: (b) => ({ x: view.ox + b.x * view.scale, y: view.oy + b.y * view.scale }),
   };
 })();

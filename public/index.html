@@ -24,36 +24,94 @@
     <div id="lvlLabel">第 1 關</div>
     <div id="powerBar"></div>
   </div>
+  <button id="btnHalf" class="icon-btn pct" aria-label="出兵比例">100%</button>
   <button id="btnSpeed" class="icon-btn" aria-label="速度">1×</button>
 </div>
 
 <div id="toast" class="hidden"></div>
 
-<div id="hint" class="hidden">👆 由<b class="c-blue">藍色</b>基地拖去<b>相連</b>嘅地盤出兵<br><small>拖到目標㩒住 1 秒 = 自動送兵</small></div>
+<div id="hint" class="hidden">👆 由<b class="c-blue">藍色</b>基地拖去<b>相連</b>嘅地盤出兵<br><small>拖到目標停 1 秒 = 自動送兵 · 雙擊自己基地 = 升級</small></div>
 
 <div id="menu" class="screen">
   <div class="logo">
     <div class="logo-en">TURF RUSH</div>
     <div class="logo-zh">地盤戰</div>
   </div>
-  <div class="lvl-pick">
-    <button id="prevLv" class="icon-btn" aria-label="上一關">‹</button>
-    <div class="lvl-num"><span>關卡</span><b id="menuLv">1</b></div>
-    <button id="nextLv" class="icon-btn" aria-label="下一關">›</button>
+  <div class="seg" id="diffSeg">
+    <button data-d="0">簡單</button><button data-d="1">普通</button><button data-d="2">困難</button>
   </div>
   <button id="btnPlay" class="big">開始</button>
-  <div class="howto">
-    拖住你嘅<b class="c-blue">藍色</b>基地去目標，放手就出兵<br>
-    只可以攻打同你地盤<b>相連</b>嘅格，⛰ 山過唔到<br>
-    兵會沿住你自己嘅地盤行去前線<br>
-    拖到目標<b>㩒住 1 秒</b> = 自動不停送兵<br>
-    撳一下出發基地取消自動 · 每個基地最多 <b>40</b> 兵<br>
-    攻佔晒所有敵人基地就贏
-  </div>
+  <button id="legend" class="legend" aria-label="地圖建築說明">
+    <span class="lg-title">地圖建築 · 撳睇詳情</span>
+    <span class="lg-row">
+      <span class="lg"><i>⚒️</i><b>兵營</b><small>加兵快一倍</small></span>
+      <span class="lg"><i>🛡️</i><b>城堡</b><small>防守 ×2</small></span>
+      <span class="lg"><i>🏹</i><b>箭塔</b><small>射附近敵兵</small></span>
+      <span class="lg"><i>⛰️</i><b>山</b><small>過唔到</small></span>
+    </span>
+  </button>
+  <div class="grid-wrap"><div id="lvlGrid" class="lvl-grid"></div></div>
   <div class="row">
+    <button id="btnHelp" class="small">📖 玩法</button>
     <button id="btnMute" class="small">🔊 聲音：開</button>
     <button id="btnReset" class="small">重設進度</button>
   </div>
+</div>
+
+<div id="helpScr" class="screen hidden">
+  <div class="help">
+    <h2>玩法</h2>
+    <h3>出兵</h3>
+    <ul>
+      <li>由自己（<b class="c-blue">藍色</b>）基地<b>拖</b>去目標，放手就出兵。拖過幾個自己基地會一齊出。</li>
+      <li>拖到目標<b>停 1 秒</b>，個圈填滿就變<b>自動送兵</b>，會不停送新兵過去。撳一下出發基地就取消。</li>
+      <li>右上角 <b>100% / 50%</b>：每次出全部定一半兵（自動送兵唔受影響）。</li>
+      <li>都可以撳一下自己基地，再撳目標。</li>
+    </ul>
+    <h3>地形</h3>
+    <ul>
+      <li>只可以攻打<b>同你地盤相連</b>嘅格。⛰ 山過唔到，海都過唔到。</li>
+      <li>兵會沿住你自己嘅地盤一路行去前線。</li>
+      <li>地圖有 6 款：大陸、群島、環湖、大河、雙城、山脈。</li>
+    </ul>
+    <h3>升級</h3>
+    <ul>
+      <li><b>雙擊</b>自己基地：用 20 兵升 Lv2，再用 30 兵升 Lv3。</li>
+      <li>兵上限 40 → 60 → 80，而且加兵快啲。基地被人攻佔會跌一級。</li>
+    </ul>
+    <h3 id="helpBuildings">地圖建築</h3>
+    <p class="help-note">有建築嘅基地左上角有個小圖示。佔領咗就變你嘅，效果幫你；喺敵人手就幫敵人。喺地圖撳一下建築都會講佢係乜。</p>
+    <div class="bld">
+      <div class="bld-ic">⚒️</div>
+      <div><b>兵營</b><span>加兵速度快一倍。早啲搶落手，後面兵源會多好多。</span></div>
+    </div>
+    <div class="bld">
+      <div class="bld-ic">🛡️</div>
+      <div><b>城堡</b><span>防守 ×2：敵兵要兩個先扣到一兵。好難打，但攞到就係堅固嘅前線。</span></div>
+    </div>
+    <div class="bld">
+      <div class="bld-ic">🏹</div>
+      <div><b>箭塔</b><span>每半秒射走射程（虛線圈）入面一個敵兵，連路過嘅都射。中立箭塔乜人都射，要一次過派多啲兵。</span></div>
+    </div>
+    <div class="bld">
+      <div class="bld-ic">⛰️</div>
+      <div><b>山</b><span>過唔到，兵要繞路。河同湖都一樣過唔到，要行橋。</span></div>
+    </div>
+    <h3>基地上面嘅記號</h3>
+    <ul>
+      <li><b>金色框</b>：兵已經滿（Lv1 40、Lv2 60、Lv3 80）。</li>
+      <li><b>底部黃點</b>：基地等級（兩粒 = Lv2，三粒 = Lv3）。</li>
+      <li><b>右上 ⟳</b>：呢個基地開咗自動送兵。</li>
+      <li><b>外面淡色圈</b>：大基地，加兵快啲。</li>
+      <li><b>?</b>：迷霧入面，睇唔到。</li>
+    </ul>
+    <h3>其他</h3>
+    <ul>
+      <li>每 5 關係<b>迷霧關</b>：只睇到同你相連嘅格。</li>
+      <li>⭐ 過關越快星越多，每個難度分開計。</li>
+    </ul>
+  </div>
+  <button id="btnHelpClose" class="big">明白</button>
 </div>
 
 <div id="pauseScr" class="screen hidden">
@@ -65,7 +123,9 @@
 
 <div id="resultScr" class="screen hidden">
   <h2 id="resTitle">勝利！</h2>
+  <div id="resStars" class="stars"></div>
   <p id="resSub"></p>
+  <p id="resPar" class="par"></p>
   <button id="btnNext" class="big">下一關</button>
   <button id="btnRetry" class="mid">再玩一次</button>
   <button id="btnHome" class="mid">返主頁</button>
